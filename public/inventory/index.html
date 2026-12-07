@@ -553,6 +553,54 @@ body.displaying{overflow:hidden}
 .site-form{max-width:760px;margin-top:14px}
 @media (max-width:720px){.pcards{grid-template-columns:1fr}.pcard{grid-template-columns:48px 1fr}.pc-actions{grid-column:1/-1;justify-content:flex-end}.pc-photo{width:48px;height:48px}}
 
+/* custody: lots, hand-overs, part history */
+.sec-title{display:flex;align-items:center;gap:8px;margin:26px 0 10px;font:italic 700 20px/1.1 var(--display);text-transform:uppercase}
+.sec-title:first-child{margin-top:4px}
+.sec-title.small{font-size:16px;margin:22px 0 8px}
+.hint.tight{margin:-4px 0 12px;font-size:14px}
+.lots{display:grid;gap:8px;margin-bottom:8px}
+.lot{background:var(--surface);border:1px solid var(--line);border-left:5px solid var(--brand);padding:10px 12px}
+.lot.overdue{border-left-color:var(--bad)}
+.lot-main{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center}
+.lot-qty{font:700 22px/1 var(--display);min-width:2.2ch}
+.lot-name{font-weight:600}
+.lot-text small{display:block;color:var(--muted);font-size:13px}
+.lot-text small .over{color:var(--bad);font-weight:600}
+.lot-text .lot-note{color:var(--ink-2);font-style:italic}
+.lot-offer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:8px;padding:7px 10px;background:var(--info-tint);font-size:13.5px}
+.lot-offer.settled{background:var(--surface-2);color:var(--ink-2)}
+.req.handover{border-left-color:var(--info)}
+.req.handover.pending{border-left-color:var(--warn)}
+.holders{list-style:none;margin:8px 0 10px;padding:0;display:grid;gap:4px;font-size:14px}
+.holders li{padding:5px 10px;background:var(--surface-2)}
+.holders li.pend{background:var(--info-tint)}
+.hist{margin-top:10px;font-size:13.5px}
+.hist summary{cursor:pointer;color:var(--ink-2);font-weight:600}
+.hist ol{margin:6px 0 0;padding-left:20px;display:grid;gap:4px}
+.hist-note{color:var(--ink-2)}
+.ret-grid{display:grid;grid-template-columns:1fr 84px 84px;gap:6px 10px;align-items:center;margin:0 0 6px}
+.ret-grid>span:not(.ret-who){font:600 13px/1 var(--display);color:var(--muted)}
+.ret-who{padding:6px 0;border-bottom:1px solid var(--line)}
+.ret-who small{display:block;color:var(--muted)}
+.ret-grid input{min-height:38px}
+.tree{border:1px solid var(--line);padding:10px 14px 12px;margin-bottom:10px;background:var(--surface)}
+.tree h3{margin:0 0 6px;font:600 15.5px/1.3 var(--display)}
+.tree-l,.tree-l ul{list-style:none;margin:0;padding:0}
+.tree-l ul{margin-left:12px;padding-left:14px;border-left:2px solid var(--brand-tint)}
+.tree-l li{padding:5px 0 0}
+.node{font-size:14px}
+.node-bits{font-size:13px;color:var(--ink-2)}
+.node-note{font-size:13px;color:var(--ink-2);font-style:italic}
+.tbl.log{min-width:560px;font-size:13.5px}
+.tbl.log .when{white-space:nowrap;color:var(--ink-2)}
+.settings-box{margin-top:30px}
+.radios{display:grid;gap:8px;max-width:620px}
+.radio-line{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1.5px solid var(--line);background:var(--surface);cursor:pointer}
+.radio-line:has(input:checked){border-color:var(--ink)}
+.radio-line input{width:18px;height:18px;min-height:0;margin:2px 0 0;accent-color:var(--brand);flex:none}
+.radio-line small{display:block;color:var(--muted);font-size:13px}
+@media (max-width:720px){.lot-main{grid-template-columns:auto 1fr}.lot-main .btn{grid-column:1/-1;justify-self:start}.ret-grid{grid-template-columns:1fr 64px 64px}}
+
 /* logo swap for dark mode (kept last so it wins) */
 .logo-dark{display:none}
 @media (prefers-color-scheme:dark){
@@ -636,6 +684,7 @@ function relTime(iso) {
    ===================================================================== */
 // <domain>
 const TYPE_LABEL = { component: 'Parts', help: 'Help', guidance: 'Guidance' };
+const username = email => String(email || '').split('@')[0];
 const isOverdue = r => r.status === 'issued' && !!r.dueDate && r.dueDate < localDate();
 
 // Tags: split on , ; or |, trim, de-duplicate case-insensitively (first spelling wins), max 12.
@@ -656,6 +705,7 @@ function cleanComponent(d) {
     kind: d.kind === 'consumable' ? 'consumable' : 'returnable',
     notes: String(d.notes || '').trim(),
     tags: normTags(d.tags),
+    forwardApproval: !!d.forwardApproval, // passing it on between members needs core-team approval (see Custody)
   };
 }
 function newComponent(d) {
@@ -714,7 +764,63 @@ function describeChange(before, after) {
   return out.join('; ');
 }
 
-function planTransition(r, comps, action, extra = {}, actor = '') {
+/*
+  Custody: who has the parts right now.
+    Handing over returnable parts turns each part on the request into a "lot",
+    holdings/{requestId}__{componentId}, held by the requester. Passing some on splits a lot: the giver's
+    qty goes down and the receiver gets a child lot, holdings/t_{transferId}, that points back to it.
+    All lots of one part on one request share a rootId, so they form a tree: who held it, from whom, when.
+    Returns are recorded against a lot, any number of times. The request closes when nothing is left out
+    (request.outQty reaches 0). Passing parts between members never changes outQty.
+    Units are counted, not identified: "2 of the 4 servos went to Kabir" is exact, "servo #3" is not.
+
+  Hand-overs: transfers/{id}
+    pending   waiting for the receiver to accept (and the core team, if approval is needed)
+    accepted  the receiver accepted; the core team confirms
+    done      custody moved
+    declined (by the receiver) · cancelled (by the giver) · rejected (by the core team)
+*/
+const TRANSFER_OPEN = ['pending', 'accepted'];
+const APPROVAL_MODES = ['flagged', 'always', 'never'];
+const holdingIdFor = (requestId, componentId) => `${requestId}__${componentId}`;
+const childIdFor = transferId => `t_${transferId}`;
+const returnedOf = h => (h.returns || []).reduce((a, x) => a + (Number(x.back) || 0), 0);
+const lostOf = h => (h.returns || []).reduce((a, x) => a + (Number(x.lost) || 0), 0);
+// Units this lot gave to other people (they're in its child lots now).
+const passedOf = h => Math.max(0, Number(h.originalQty) - Number(h.qty) - returnedOf(h) - lostOf(h));
+const returnableQty = r => (r.items || []).filter(i => i.kind !== 'consumable').reduce((a, i) => a + Number(i.qty), 0);
+// Units of a loan still out: stored on newer loans, all of it on loans handed over before custody existed.
+const outQtyOf = r => (r.custody ? Number(r.outQty) || 0 : returnableQty(r));
+const needsClubApproval = (mode, comp) => mode === 'always' || (mode !== 'never' && !!(comp && comp.forwardApproval));
+// "202501101" or "202501101@dau.ac.in" → "202501101@dau.ac.in"
+const toCollegeEmail = v => {
+  const s = String(v || '').trim().toLowerCase();
+  return s.includes('@') ? s : s ? `${s}@${CONFIG.allowedDomains[0]}` : '';
+};
+
+// The first lot of each returnable part on a loan, held by the requester.
+function rootLots(r, rid, at) {
+  return Object.fromEntries((r.items || []).filter(i => i.kind !== 'consumable').map(i => {
+    const id = holdingIdFor(rid, i.componentId);
+    return [id, {
+      componentId: i.componentId, name: i.name, requestId: rid, rootId: id, parentId: '', transferId: '',
+      holderEmail: r.requesterEmail, holderName: r.requesterName || '', fromEmail: '', fromName: '',
+      qty: Number(i.qty), originalQty: Number(i.qty), returns: [], status: 'active', dueDate: r.dueDate || '', note: '',
+      createdAt: r.issuedAt || at, updatedAt: at,
+    }];
+  }));
+}
+// The receiver's lot after a hand-over.
+function childFromTransfer(t, tid, holderName, at) {
+  return {
+    componentId: t.componentId, name: t.name, requestId: t.requestId, rootId: t.rootId, parentId: t.holdingId, transferId: tid,
+    holderEmail: t.toEmail, holderName: String(holderName || '').slice(0, 60), fromEmail: t.fromEmail, fromName: t.fromName || '',
+    qty: t.qty, originalQty: t.qty, returns: [], status: 'active', dueDate: t.dueDate || '', note: t.note || '',
+    createdAt: at, updatedAt: at,
+  };
+}
+
+function planTransition(r, comps, action, extra = {}, actor = '', holds = {}, rid = '') {
   const at = nowISO();
   const isParts = r.type === 'component';
   const need = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -722,6 +828,7 @@ function planTransition(r, comps, action, extra = {}, actor = '') {
   const cur = (id, k) => (patches[id] && patches[id][k] !== undefined ? patches[id][k] : comps[id][k]);
   const setP = (id, p) => { patches[id] = { ...(patches[id] || {}), ...p }; };
   const reqPatch = {};
+  const holdPatches = {}, holdCreates = {};
   let status, change = '';
 
   // Moves stock from what is reserved now (before) to what should be reserved (after).
@@ -745,6 +852,25 @@ function planTransition(r, comps, action, extra = {}, actor = '') {
     reqPatch.items = lines;
   };
   const edited = () => cleanLines(extra.items || r.items, comps);
+
+  // Lots: the stored ones, plus (for loans handed over before custody existed) the ones they would have had.
+  const legacy = r.status === 'issued' && !r.custody ? rootLots(r, rid, at) : {};
+  const lotOf = id => {
+    const base = holds[id] || legacy[id];
+    return base ? { ...base, ...(holdPatches[id] || {}), ...(holdCreates[id] || {}) } : null;
+  };
+  const putLot = (id, p) => {
+    if (holds[id]) holdPatches[id] = { ...(holdPatches[id] || {}), ...p };
+    else holdCreates[id] = { ...lotOf(id), ...p };
+  };
+  // Writes the lots an older loan never had, so its holder can pass them on.
+  const adoptLegacy = () => {
+    if (r.custody || r.status !== 'issued') return;
+    need(rid, 'Missing request id.');
+    for (const id of Object.keys(legacy)) if (!holds[id] && !holdCreates[id]) holdCreates[id] = { ...legacy[id] };
+    reqPatch.custody = 1;
+    reqPatch.outQty = returnableQty(r);
+  };
 
   switch (action) {
     case 'review': {
@@ -791,6 +917,14 @@ function planTransition(r, comps, action, extra = {}, actor = '') {
       if (returnable) {
         need(/^\d{4}-\d{2}-\d{2}$/.test(extra.dueDate || ''), 'Pick a return date.');
         reqPatch.dueDate = extra.dueDate;
+        // Each returnable part becomes a lot held by the requester. Skipped while the custody rules
+        // aren't deployed (extra.noCustody), so hand-overs keep working the old way.
+        if (!extra.noCustody) {
+          need(rid, 'Missing request id.');
+          Object.assign(holdCreates, rootLots({ ...r, items: lines, dueDate: extra.dueDate, issuedAt: at }, rid, at));
+          reqPatch.custody = 1;
+          reqPatch.outQty = returnableQty({ items: lines });
+        }
       }
       reqPatch.issuedAt = at;
       status = returnable ? 'issued' : 'closed';
@@ -798,19 +932,75 @@ function planTransition(r, comps, action, extra = {}, actor = '') {
     }
     case 'return': {
       need(r.status === 'issued', 'Only parts that are out can be marked returned.');
-      const lost = [];
-      for (const it of r.items || []) {
-        if (it.kind === 'consumable') continue;
-        const back = clampInt(extra.returned && extra.returned[it.componentId] !== undefined ? extra.returned[it.componentId] : it.qty, 0, it.qty);
-        const missing = it.qty - back;
-        if (missing) lost.push(`${missing} × ${it.name}`);
-        if (!comps[it.componentId]) continue; // part deleted since; nothing to restock
-        const total = Math.max(0, cur(it.componentId, 'totalQty') - missing);
-        setP(it.componentId, { totalQty: total, availableQty: Math.min(total, cur(it.componentId, 'availableQty') + back) });
+      const note = String(extra.note || '').trim();
+      if (extra.returned && !extra.returns) {
+        // Everything at once, per part (used while the custody rules aren't deployed).
+        need(!r.custody, 'Record returns lot by lot for this loan.');
+        const lost = [];
+        for (const it of r.items || []) {
+          if (it.kind === 'consumable') continue;
+          const back = clampInt(extra.returned[it.componentId] !== undefined ? extra.returned[it.componentId] : it.qty, 0, it.qty);
+          const missing = it.qty - back;
+          if (missing) lost.push(`${missing} × ${it.name}`);
+          if (!comps[it.componentId]) continue; // part deleted since; nothing to restock
+          const total = Math.max(0, cur(it.componentId, 'totalQty') - missing);
+          setP(it.componentId, { totalQty: total, availableQty: Math.min(total, cur(it.componentId, 'availableQty') + back) });
+        }
+        reqPatch.returnedAt = at;
+        if (lost.length) reqPatch.lossNote = lost.join(', ');
+        status = 'closed';
+        break;
       }
-      reqPatch.returnedAt = at;
-      if (lost.length) reqPatch.lossNote = lost.join(', ');
-      status = 'closed';
+      adoptLegacy();
+      const entries = Object.entries(extra.returns || {}).filter(([, v]) => v && (Number(v.back) || Number(v.lost)));
+      need(entries.length, 'Enter how many came back, or how many were lost.');
+      let out = outQtyOf(r);
+      const backs = [], losses = [];
+      for (const [hid, v] of entries) {
+        const h = lotOf(hid);
+        need(h && h.requestId === rid && h.status === 'active', 'Some of these parts aren’t out any more. Close this and try again.');
+        const b = Number(v.back) || 0, l = Number(v.lost) || 0;
+        need(Number.isInteger(b) && Number.isInteger(l) && b >= 0 && l >= 0, 'Use whole numbers.');
+        const who = h.holderName || username(h.holderEmail);
+        need(b + l <= h.qty, `${who} has ${h.qty} × ${h.name}, not ${b + l}.`);
+        const left = h.qty - b - l;
+        putLot(hid, {
+          qty: left, status: left ? 'active' : 'closed', updatedAt: at, ...(left ? {} : { closedAt: at }),
+          returns: [...(h.returns || []), { back: b, lost: l, at, by: actor, ...(note ? { note } : {}) }],
+        });
+        if (comps[h.componentId]) {
+          const total = Math.max(0, cur(h.componentId, 'totalQty') - l);
+          setP(h.componentId, { totalQty: total, availableQty: Math.min(total, cur(h.componentId, 'availableQty') + b) });
+        }
+        out -= b + l;
+        if (b) backs.push(`${b} × ${h.name} from ${who}`);
+        if (l) losses.push(`${l} × ${h.name} (${who})`);
+      }
+      need(out >= 0, 'That’s more than is out on this loan.');
+      change = [backs.length ? `returned ${backs.join(', ')}` : '', losses.length ? `lost ${losses.join(', ')}` : ''].filter(Boolean).join('; ');
+      reqPatch.outQty = out;
+      if (losses.length) reqPatch.lossNote = [r.lossNote, losses.join(', ')].filter(Boolean).join(', ');
+      if (out === 0) { reqPatch.returnedAt = at; status = 'closed'; } else status = 'issued';
+      break;
+    }
+    case 'extend': {
+      need(isParts && r.status === 'issued', 'Only loans that are out have a return date.');
+      need(/^\d{4}-\d{2}-\d{2}$/.test(extra.dueDate || ''), 'Pick a return date.');
+      need(extra.dueDate !== r.dueDate, 'That’s already the return date.');
+      change = `return date ${r.dueDate ? fmtDay(r.dueDate) : 'none'} → ${fmtDay(extra.dueDate)}`;
+      reqPatch.dueDate = extra.dueDate;
+      adoptLegacy();
+      for (const id of [...Object.keys(holds), ...Object.keys(holdCreates)]) {
+        const h = lotOf(id);
+        if (h && h.requestId === rid && h.status === 'active') putLot(id, { dueDate: extra.dueDate, updatedAt: at });
+      }
+      status = 'issued';
+      break;
+    }
+    case 'migrate': {
+      need(r.status === 'issued' && !r.custody, 'Nothing to set up.');
+      adoptLegacy();
+      status = 'issued';
       break;
     }
     case 'cancel': {
@@ -829,12 +1019,105 @@ function planTransition(r, comps, action, extra = {}, actor = '') {
   }
 
   const note = String(extra.note || '').trim();
-  if (note) reqPatch.adminNote = note;
+  // Notes on returns and date changes stay in the history; the note shown to the requester is kept.
+  if (note && !['return', 'extend', 'migrate'].includes(action)) reqPatch.adminNote = note;
+  if (note && action === 'return' && status === 'closed') reqPatch.adminNote = note;
   reqPatch.status = status;
   reqPatch.updatedAt = at;
-  reqPatch.handledBy = actor;
-  reqPatch.history = [...(r.history || []), { status, by: actor, at, ...(note ? { note } : {}), ...(change ? { change } : {}) }];
-  return { reqPatch, compPatches: patches };
+  if (action !== 'migrate') {
+    reqPatch.handledBy = actor;
+    reqPatch.history = [...(r.history || []), { status, by: actor, at, ...(note ? { note } : {}), ...(change ? { change } : {}) }];
+  }
+  return { reqPatch, compPatches: patches, holdPatches, holdCreates };
+}
+
+// A holder offers some of their lot to someone else. Returns the new transfer document.
+function planOffer(h, hid, comp, mode, d, me, myName) {
+  const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+  need(h && h.holderEmail === me && h.status === 'active' && h.qty > 0, 'You don’t have these parts any more.');
+  const to = toCollegeEmail(d.to);
+  need(emailOk(to) && emailAllowed(to), `Enter their student ID or ${domainsText()} email.`);
+  need(to !== me, 'That’s your own ID.');
+  const qty = Number(d.qty);
+  need(Number.isInteger(qty) && qty >= 1 && qty <= h.qty, h.qty === 1 ? 'You have 1 to pass on.' : `Pass on between 1 and ${h.qty}.`);
+  return {
+    holdingId: hid, requestId: h.requestId, rootId: h.rootId, componentId: h.componentId, name: h.name, qty,
+    fromEmail: me, fromName: String(myName || '').slice(0, 60), toEmail: to, toName: '',
+    note: String(d.note || '').trim().slice(0, 500), dueDate: h.dueDate || '',
+    needsApproval: needsClubApproval(mode, comp), status: 'pending', createdAt: SERVER_TIME, updatedAt: SERVER_TIME,
+  };
+}
+
+// The receiver answers. Returns the writes. "accept" moves custody unless the core team still has to approve,
+// or the caller asks it not to (confirm: false, used when the database refuses the direct move).
+function planAnswer(t, tid, answer, me, myName, d = {}) {
+  const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+  need(t && t.toEmail === me, 'This hand-over isn’t addressed to you.');
+  const reply = String(d.note || '').trim().slice(0, 500);
+  const base = { toName: String(myName || '').slice(0, 60), updatedAt: SERVER_TIME, ...(reply ? { replyNote: reply } : {}) };
+  if (answer === 'decline') {
+    need(TRANSFER_OPEN.includes(t.status), 'This hand-over is already settled.');
+    return [{ op: 'update', path: `transfers/${tid}`, data: { ...base, status: 'declined', decidedAt: SERVER_TIME } }];
+  }
+  need(answer === 'accept', 'Unknown answer.');
+  need(t.status === 'pending', t.status === 'accepted' ? 'You’ve accepted already. The core team confirms it next.' : 'This hand-over is already settled.');
+  const cleared = !t.needsApproval || !!t.approvedAt;
+  if (!cleared || d.confirm === false) return [{ op: 'update', path: `transfers/${tid}`, data: { ...base, status: 'accepted', acceptedAt: SERVER_TIME } }];
+  return [
+    { op: 'update', path: `transfers/${tid}`, data: { ...base, status: 'done', acceptedAt: SERVER_TIME, doneAt: SERVER_TIME } },
+    { op: 'set', path: `holdings/${childIdFor(tid)}`, data: childFromTransfer(t, tid, myName, SERVER_TIME) },
+    // The receiver can't read the giver's lot, so this subtracts without reading. The rules check the result.
+    { op: 'update', path: `holdings/${t.holdingId}`, data: { qty: { __inc: -t.qty }, lastTransferId: tid, updatedAt: SERVER_TIME } },
+  ];
+}
+
+// Core-team decisions on a hand-over, inside a transaction that has read the transfer and the giver's lot.
+//   approve:  before the receiver accepts, marks it approved; after, moves custody.
+//   complete: moves custody now (the core team saw it happen).
+//   reject:   stops it.
+function planTransferAction(t, tid, lot, action, d, actor) {
+  const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+  const at = nowISO();
+  need(t, 'That hand-over no longer exists.');
+  need(TRANSFER_OPEN.includes(t.status), 'This hand-over is already settled.');
+  const note = String(d.note || '').trim().slice(0, 500);
+  const by = { decidedBy: actor, updatedAt: at, ...(note ? { clubNote: note } : {}) };
+  if (action === 'reject') return [{ op: 'update', path: `transfers/${tid}`, data: { ...by, status: 'rejected', decidedAt: at } }];
+  const move = () => {
+    need(lot && lot.status === 'active', 'The giver’s lot is closed: those parts were returned to the club.');
+    need(lot.qty >= t.qty, `${t.fromName || username(t.fromEmail)} has only ${lot.qty} × ${t.name} now, not ${t.qty}.`);
+    return [
+      { op: 'update', path: `transfers/${tid}`, data: { ...by, status: 'done', doneAt: at, ...(t.needsApproval && !t.approvedAt ? { approvedBy: actor, approvedAt: at } : {}) } },
+      { op: 'set', path: `holdings/${childIdFor(tid)}`, data: childFromTransfer(t, tid, t.toName || d.toName || '', at) },
+      { op: 'update', path: `holdings/${t.holdingId}`, data: { qty: lot.qty - t.qty, lastTransferId: tid, updatedAt: at } },
+    ];
+  };
+  if (action === 'complete') return move();
+  need(action === 'approve', 'Unknown action.');
+  if (t.status === 'accepted') return move();
+  need(t.needsApproval && !t.approvedAt, 'This hand-over doesn’t need approval.');
+  return [{ op: 'update', path: `transfers/${tid}`, data: { ...by, approvedBy: actor, approvedAt: at } }];
+}
+
+// The core team records a hand-over that already happened, for a member. Done at once.
+function planRecordedHandover(lot, hid, d, actor, tid, names = {}) {
+  if (!lot || lot.status !== 'active' || !(lot.qty > 0)) throw new Error('Those parts aren’t out any more.');
+  const at = nowISO();
+  const t = { ...planOffer(lot, hid, null, 'never', d, lot && lot.holderEmail, lot && lot.holderName), needsApproval: false };
+  const toName = String(names[t.toEmail] || '').slice(0, 60);
+  const done = { ...t, toName, status: 'done', recordedBy: actor, decidedBy: actor, createdAt: at, updatedAt: at, doneAt: at };
+  return [
+    { op: 'set', path: `transfers/${tid}`, data: done },
+    { op: 'set', path: `holdings/${childIdFor(tid)}`, data: childFromTransfer(done, tid, toName, at) },
+    { op: 'update', path: `holdings/${hid}`, data: { qty: lot.qty - t.qty, lastTransferId: tid, updatedAt: at } },
+  ];
+}
+
+// The giver withdraws an offer that hasn't been settled.
+function planCancelOffer(t, tid, me) {
+  if (!t || t.fromEmail !== me) throw new Error('Only the person passing the parts on can cancel this.');
+  if (!TRANSFER_OPEN.includes(t.status)) throw new Error('This hand-over is already settled.');
+  return [{ op: 'update', path: `transfers/${tid}`, data: { status: 'cancelled', decidedAt: SERVER_TIME, updatedAt: SERVER_TIME } }];
 }
 // </domain>
 
@@ -859,8 +1142,16 @@ async function makeFirebaseBackend() {
   const col = n => collection(db, n);
   const rows = snap => snap.docs.map(d => ({ id: d.id, ...d.data() }));
   const onErr = e => toast(friendly(e), 'err');
-  const withTime = data => Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v === SERVER_TIME ? fs.serverTimestamp() : v]));
-  const plainDoc = d => { const o = { id: d.id }; for (const [k, v] of Object.entries(d.data())) o[k] = v && typeof v.toDate === 'function' ? v.toDate().toISOString() : v; return o; };
+  // SERVER_TIME → server timestamp; { __inc: n } → add n without reading the field first.
+  const withTime = data => Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v === SERVER_TIME ? fs.serverTimestamp() : v && typeof v === 'object' && '__inc' in v ? fs.increment(v.__inc) : v]));
+  const plainData = d => { const o = {}; for (const [k, v] of Object.entries(d.data())) o[k] = v && typeof v.toDate === 'function' ? v.toDate().toISOString() : v; return o; };
+  const plainDoc = d => ({ id: d.id, ...plainData(d) });
+  const writeOp = (w, o) => {
+    const ref = doc(db, o.path);
+    if (o.op === 'delete') w.delete(ref);
+    else if (o.op === 'update') w.update(ref, withTime(o.data));
+    else w.set(ref, withTime(o.data), { merge: !!o.merge });
+  };
 
   return {
     demo: false,
@@ -903,31 +1194,28 @@ async function makeFirebaseBackend() {
     async cancelOwnRequest(id) { await updateDoc(doc(db, 'requests', id), { status: 'cancelled', updatedAt: nowISO() }); },
     async updateOwnRequest(id, patch) { await updateDoc(doc(db, 'requests', id), { ...patch, updatedAt: nowISO() }); },
     async idToken() { return auth.currentUser ? auth.currentUser.getIdToken() : ''; },
-    async transition(id, action, extra, actor) {
+    // Reads with get(path) inside one transaction, then applies the writes plan() returns.
+    // Firestore may run plan() more than once if the documents change underneath it.
+    async txn(plan) {
       await runTransaction(db, async tx => {
-        const rRef = doc(db, 'requests', id);
-        const rs = await tx.get(rRef);
-        if (!rs.exists()) throw new Error('That request no longer exists.');
-        const r = rs.data();
-        const comps = {};
-        for (const cid of [...new Set([...(r.items || []), ...((extra && extra.items) || [])].map(i => i.componentId).filter(Boolean))]) {
-          const cs = await tx.get(doc(db, 'components', cid));
-          if (cs.exists()) comps[cid] = cs.data();
-        }
-        const { reqPatch, compPatches } = planTransition(r, comps, action, extra, actor);
-        for (const [cid, p] of Object.entries(compPatches)) tx.update(doc(db, 'components', cid), { ...p, updatedAt: nowISO() });
-        tx.update(rRef, reqPatch);
+        const ops = await plan(async path => { const s = await tx.get(doc(db, path)); return s.exists() ? plainData(s) : null; });
+        ops.forEach(o => writeOp(tx, o));
       });
     },
+    newId(path) { return doc(collection(db, path)).id; },
     watchAdmins(cb) { return onSnapshot(col('admins'), s => cb(s.docs.map(d => ({ email: d.id, ...d.data() }))), onErr); },
     async addAdmin(email, actor) { await setDoc(doc(db, 'admins', email), { addedBy: actor, addedAt: nowISO() }); },
     async removeAdmin(email) { await deleteDoc(doc(db, 'admins', email)); },
 
     // Generic helpers used by events, attendance, private remarks and site content.
     // Timestamps come back as ISO strings so the rest of the app never sees Firestore types.
-    watchPath(path, cb, filter) {
+    watchPath(path, cb, filter, onError = onErr) {
       const ref = collection(db, path);
-      return onSnapshot(filter ? query(ref, fs.where(filter[0], filter[1], filter[2])) : ref, s => cb(s.docs.map(plainDoc)), onErr);
+      return onSnapshot(filter ? query(ref, fs.where(filter[0], filter[1], filter[2])) : ref, s => cb(s.docs.map(plainDoc)), onError);
+    },
+    async queryPath(path, filter) {
+      const ref = collection(db, path);
+      return (await fs.getDocs(filter ? query(ref, fs.where(filter[0], filter[1], filter[2])) : ref)).docs.map(plainDoc);
     },
     async getPath(path) { const s = await getDoc(doc(db, path)); return s.exists() ? plainDoc(s) : null; },
     async setPath(path, data, merge = false) { await setDoc(doc(db, path), withTime(data), { merge }); },
@@ -936,7 +1224,7 @@ async function makeFirebaseBackend() {
     async batchWrite(ops) {
       for (let i = 0; i < ops.length; i += 400) {
         const b = writeBatch(db);
-        ops.slice(i, i + 400).forEach(o => (o.op === 'delete' ? b.delete(doc(db, o.path)) : b.set(doc(db, o.path), withTime(o.data), { merge: !!o.merge })));
+        ops.slice(i, i + 400).forEach(o => writeOp(b, o));
         await b.commit();
       }
     },
@@ -1007,15 +1295,17 @@ function seedData() {
     c_l298n: C('L298N motor driver', 'Motors & drivers', 'loc_c', 'returnable', 10, 10, '', ['DC motor', 'line follower']),
     c_a4988: C('A4988 stepper driver', 'Motors & drivers', 'loc_c', 'returnable', 4, 0, '', ['stepper']),
     c_lcd: C('16×2 LCD with I²C backpack', 'Displays', 'loc_d', 'returnable', 8, 8, '', ['I2C']),
-    c_bb: C('Breadboard, 830 points', 'Prototyping', 'loc_shelf', 'returnable', 25, 23, '', ['beginner']),
+    c_bb: C('Breadboard, 830 points', 'Prototyping', 'loc_shelf', 'returnable', 25, 24, '', ['beginner']),
     c_jumper: C('Jumper wires M–M, pack of 40', 'Prototyping', 'loc_shelf', 'consumable', 30, 30),
     c_led: C('5 mm LEDs, assorted', 'Passives', 'loc_e', 'consumable', 300, 300, '', ['beginner']),
     c_res: C('10 kΩ resistors', 'Passives', 'loc_e', 'consumable', 200, 200),
     c_dmm: C('Digital multimeter', 'Tools', 'loc_tools', 'returnable', 5, 5, '', ['measurement']),
     c_iron: C('Soldering iron, 60 W', 'Tools', 'loc_tools', 'returnable', 4, 4, 'Use only at the lab bench', ['soldering']),
     c_solder: C('Solder wire 0.8 mm, roll', 'Tools', 'loc_tools', 'consumable', 6, 6, '', ['soldering']),
-    c_18650: C('18650 Li-ion cell', 'Power', 'loc_locker', 'returnable', 5, 1, 'Return charged, never below 3 V', ['battery', 'Li-ion']),
+    c_18650: C('18650 Li-ion cell', 'Power', 'loc_locker', 'returnable', 5, 2, 'Return charged, never below 3 V', ['battery', 'Li-ion']),
   };
+  components.c_a4988.forwardApproval = true; // passing these on needs core-team approval
+  components.c_rpi.forwardApproval = true;
   const it = (id, qty) => ({ componentId: id, name: components[id].name, qty, kind: components[id].kind });
   const H = (...steps) => steps.map(([status, by, h, note]) => ({ status, by, at: ago(h), ...(note ? { note } : {}) }));
   const M = DEMO_USERS.member, A = DEMO_USERS.admin;
@@ -1024,8 +1314,8 @@ function seedData() {
     k2Q7wLnF4: R({ type: 'component', requesterEmail: M.email, requesterName: M.name, title: 'Line follower for the inter-college robotics event', message: 'Building with two teammates. We already have a chassis and motors.', neededBy: addDays(3), items: [it('c_nano', 1), it('c_ir', 5), it('c_l298n', 1), it('c_jumper', 1)], status: 'pending', createdAt: ago(2), history: H(['pending', M.email, 2]) }),
     p9Xc3BdR8: R({ type: 'guidance', requesterEmail: '202403322@dau.ac.in', requesterName: 'Riya (sample)', title: 'Choosing a driver for a 12 V BLDC motor', message: 'I want to run a 12 V BLDC from an ESP32. Not sure if I need an ESC or a dedicated driver board, or how to power both safely.', status: 'pending', createdAt: ago(20), history: H(['pending', '202403322@dau.ac.in', 20]) }),
     m4Zt8KyH2: R({ type: 'component', requesterEmail: '202502210@dau.ac.in', requesterName: 'Kabir (sample)', title: 'Parking sensor for an IoT course project', neededBy: addDays(1), items: [it('c_uno', 1), it('c_hcsr04', 2)], status: 'approved', adminNote: 'Pick up from the lab after 5 pm.', handledBy: A.email, createdAt: ago(30), history: H(['pending', '202502210@dau.ac.in', 30], ['approved', A.email, 26, 'Pick up from the lab after 5 pm.']) }),
-    v6Jq1MsT9: R({ type: 'component', requesterEmail: M.email, requesterName: M.name, title: 'Practice after the Arduino basics workshop', items: [it('c_uno', 2), it('c_bb', 2)], status: 'issued', issuedAt: ago(24 * 17), dueDate: addDays(-3), handledBy: A.email, createdAt: ago(24 * 18), history: H(['pending', M.email, 24 * 18], ['approved', A.email, 24 * 17.5], ['issued', A.email, 24 * 17]) }),
-    c8Wn5RgA3: R({ type: 'component', requesterEmail: '202301077@dau.ac.in', requesterName: 'Ananya (sample)', title: 'Robotic arm for the EHC showcase', items: [it('c_esp32', 2), it('c_rpi', 1), it('c_sg90', 4), it('c_a4988', 4), it('c_18650', 4)], status: 'issued', issuedAt: ago(24 * 4), dueDate: addDays(10), handledBy: A.email, createdAt: ago(24 * 5), history: H(['pending', '202301077@dau.ac.in', 24 * 5], ['approved', A.email, 24 * 4.5], ['issued', A.email, 24 * 4]) }),
+    v6Jq1MsT9: R({ type: 'component', requesterEmail: M.email, requesterName: M.name, title: 'Practice after the Arduino basics workshop', items: [it('c_uno', 2), it('c_bb', 2)], status: 'issued', issuedAt: ago(24 * 17), dueDate: addDays(-3), handledBy: A.email, createdAt: ago(24 * 18), custody: 1, outQty: 3, history: [...H(['pending', M.email, 24 * 18], ['approved', A.email, 24 * 17.5], ['issued', A.email, 24 * 17]), { status: 'issued', by: A.email, at: ago(24 * 5), change: 'returned 1 × Breadboard, 830 points from 2025 01101' }] }),
+    c8Wn5RgA3: R({ type: 'component', requesterEmail: '202301077@dau.ac.in', requesterName: 'Ananya (sample)', title: 'Robotic arm for the EHC showcase', items: [it('c_esp32', 2), it('c_rpi', 1), it('c_sg90', 4), it('c_a4988', 4), it('c_18650', 4)], status: 'issued', issuedAt: ago(24 * 4), dueDate: addDays(10), handledBy: A.email, createdAt: ago(24 * 5), custody: 1, outQty: 14, history: [...H(['pending', '202301077@dau.ac.in', 24 * 5], ['approved', A.email, 24 * 4.5], ['issued', A.email, 24 * 4]), { status: 'issued', by: A.email, at: ago(48), note: 'Swapped for a charged one', change: 'returned 1 × 18650 Li-ion cell from Ananya Iyer (sample)' }] }),
     h3Ly7PeD6: R({ type: 'help', requesterEmail: M.email, requesterName: M.name, title: 'My ESP32 won’t flash', message: 'Upload fails with “Failed to connect to ESP32: Timed out waiting for packet header”.', status: 'closed', adminNote: 'Hold the BOOT button while uploading. Sorted at the lab.', handledBy: A.email, createdAt: ago(24 * 9), history: H(['pending', M.email, 24 * 9], ['approved', A.email, 24 * 8.8], ['closed', A.email, 24 * 8]) }),
     t5Fb2VuC7: R({ type: 'component', requesterEmail: '202502210@dau.ac.in', requesterName: 'Kabir (sample)', title: 'Home media server', items: [it('c_rpi', 1)], status: 'rejected', adminNote: 'Pis are reserved for club and course projects.', handledBy: A.email, createdAt: ago(24 * 12), history: H(['pending', '202502210@dau.ac.in', 24 * 12], ['rejected', A.email, 24 * 11]) }),
   };
@@ -1054,16 +1344,39 @@ function seedData() {
     'componentPrivate/c_a4988': { remarks: 'All four are out with the robotic arm team.', rate: 120 },
     'componentPrivate/c_18650': { remarks: 'Store at 3.7 V. One cell swells slightly; keep an eye on it.', rate: 250 },
     'requestPrivate/v6Jq1MsT9': { remark: 'Promised to return after the midsems. Has a spare Uno at home.' },
+    'config/inventory': { forwardApproval: 'flagged' },
     'site/settings': { public: false, tagline: '', about: '', email: 'ehc@dau.ac.in', instagram: '', linkedin: '', github: '' },
     'projects/p_maze': { title: 'Line maze solving robot (sample)', summary: 'Learns a maze on the first run, then takes the shortest path without stopping at junctions.', description: '', status: 'ongoing', year: '2026', team: '', tags: ['robotics', 'line follower'], link: '', image: '', featured: true, published: true, order: 1 },
     'projects/p_quad': { title: 'Club quadcopter (sample)', summary: 'F405 stack, 2300 KV motors and a carbon frame, built and tuned at build nights.', description: '', status: 'completed', year: '2026', team: '', tags: ['drone'], link: '', image: '', featured: false, published: false, order: 2 },
   };
   [['Shyam Bhuva', 'Convenor'], ['Vyom Patel', 'Deputy Convenor'], ['Jeet Patel', 'Core member'], ['Rucheer Patel', 'Core member'], ['Rushiraj Khediya', 'Core member'], ['Aum Bavarva', 'Core member'], ['Preet Patel', 'Extended core member'], ['Het Sachani', 'Extended core member']]
     .forEach(([name, role], i) => { x[`team/t${i}`] = { name, role, group: /convenor/i.test(role) ? 'leads' : /extended/i.test(role) ? 'extended' : 'core', order: i + 1, photo: '', linkedin: '', github: '', email: '', published: true }; });
+  // Custody samples: Ananya passed two servos to the sample member, offered them an ESP32, and offered
+  // drivers to Kabir (A4988s need core-team approval). One cell and one breadboard came back early.
+  const AN = '202301077@dau.ac.in', AN_NAME = 'Ananya Iyer (sample)', KB = '202502210@dau.ac.in';
+  const lot = (rid, cid, holder, holderName, qty, orig, h, more = {}) => ({ componentId: cid, name: components[cid].name, requestId: rid, rootId: `${rid}__${cid}`, parentId: '', transferId: '',
+    holderEmail: holder, holderName, fromEmail: '', fromName: '', qty, originalQty: orig, returns: [], status: 'active', dueDate: requests[rid].dueDate, note: '', createdAt: ago(h), updatedAt: ago(h), ...more });
+  const R1 = 'c8Wn5RgA3', R2 = 'v6Jq1MsT9';
+  Object.assign(x, {
+    [`holdings/${R1}__c_esp32`]: lot(R1, 'c_esp32', AN, AN_NAME, 2, 2, 24 * 4),
+    [`holdings/${R1}__c_rpi`]: lot(R1, 'c_rpi', AN, AN_NAME, 1, 1, 24 * 4),
+    [`holdings/${R1}__c_sg90`]: lot(R1, 'c_sg90', AN, AN_NAME, 2, 4, 24 * 4, { lastTransferId: 'tr_sg90' }),
+    [`holdings/${R1}__c_a4988`]: lot(R1, 'c_a4988', AN, AN_NAME, 4, 4, 24 * 4),
+    [`holdings/${R1}__c_18650`]: lot(R1, 'c_18650', AN, AN_NAME, 3, 4, 24 * 4, { returns: [{ back: 1, lost: 0, at: ago(48), by: A.email, note: 'Swapped for a charged one' }] }),
+    'holdings/t_tr_sg90': lot(R1, 'c_sg90', M.email, '', 2, 2, 30, { parentId: `${R1}__c_sg90`, transferId: 'tr_sg90', fromEmail: AN, fromName: AN_NAME, note: 'For your servo test. I need them back for the arm by Friday.' }),
+    [`holdings/${R2}__c_uno`]: lot(R2, 'c_uno', M.email, M.name, 2, 2, 24 * 17),
+    [`holdings/${R2}__c_bb`]: lot(R2, 'c_bb', M.email, M.name, 1, 2, 24 * 17, { returns: [{ back: 1, lost: 0, at: ago(24 * 5), by: A.email }] }),
+    'transfers/tr_sg90': { holdingId: `${R1}__c_sg90`, requestId: R1, rootId: `${R1}__c_sg90`, componentId: 'c_sg90', name: components.c_sg90.name, qty: 2, fromEmail: AN, fromName: AN_NAME, toEmail: M.email, toName: '',
+      note: 'For your servo test. I need them back for the arm by Friday.', replyNote: 'Got them, thanks!', dueDate: requests[R1].dueDate, needsApproval: false, status: 'done', createdAt: ago(32), acceptedAt: ago(30), doneAt: ago(30), updatedAt: ago(30) },
+    'transfers/tr_esp': { holdingId: `${R1}__c_esp32`, requestId: R1, rootId: `${R1}__c_esp32`, componentId: 'c_esp32', name: components.c_esp32.name, qty: 1, fromEmail: AN, fromName: AN_NAME, toEmail: M.email, toName: '',
+      note: 'Use this one for your Wi-Fi test. Give it back to me, not the lab.', dueDate: requests[R1].dueDate, needsApproval: false, status: 'pending', createdAt: ago(3), updatedAt: ago(3) },
+    'transfers/tr_a4988': { holdingId: `${R1}__c_a4988`, requestId: R1, rootId: `${R1}__c_a4988`, componentId: 'c_a4988', name: components.c_a4988.name, qty: 2, fromEmail: AN, fromName: AN_NAME, toEmail: KB, toName: 'Kabir Desai (sample)',
+      note: 'Kabir is wiring the second axis of the arm.', dueDate: requests[R1].dueDate, needsApproval: true, status: 'accepted', createdAt: ago(6), acceptedAt: ago(5), updatedAt: ago(5) },
+  });
   return { components, requests, admins, users, locations, locationPhotos: {}, x };
 }
 function makeDemoBackend() {
-  const KEY = 'ehc-inventory-preview-v5';
+  const KEY = 'ehc-inventory-preview-v6';
   const load = () => { try { const s = localStorage.getItem(KEY); return s ? JSON.parse(s) : null; } catch { return null; } };
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { /* storage unavailable: preview still works in memory */ } };
   let db = load() || seedData();
@@ -1082,6 +1395,25 @@ function makeDemoBackend() {
   const stamp = data => Object.fromEntries(Object.entries(clone(data)).map(([k, v]) => [k, v === SERVER_TIME ? nowISO() : v]));
   const putX = (path, data, merge) => { X()[path] = merge && X()[path] ? { ...X()[path], ...stamp(data) } : stamp(data); };
   const matchFilter = (d, [k, op, v]) => (op === '==' ? d[k] === v : op === 'in' ? v.includes(d[k]) : true);
+  // Paths map onto the sample store: the older collections have their own maps, everything else lives in x.
+  const OWN = ['components', 'requests', 'admins', 'users', 'locations'];
+  const slot = path => { const [c, ...rest] = path.split('/'); return rest.length === 1 && OWN.includes(c) ? [db[c], rest[0]] : [X(), path]; };
+  const readDoc = path => { const [bag, k] = slot(path); return bag[k] ? clone(bag[k]) : null; };
+  const fields = (cur, data) => Object.fromEntries(Object.entries(clone(data)).map(([k, v]) => [k,
+    v === SERVER_TIME ? nowISO() : v && typeof v === 'object' && '__inc' in v ? (Number(cur && cur[k]) || 0) + v.__inc : v]));
+  // Applies writes all-or-nothing, with the checks the database rules make on custody.
+  const applyOps = ops => {
+    const before = JSON.stringify(db);
+    try {
+      for (const o of ops) {
+        const [bag, k] = slot(o.path);
+        if (o.op === 'delete') { delete bag[k]; continue; }
+        if (o.op === 'update' && !bag[k]) throw new Error('That record no longer exists.');
+        bag[k] = o.op === 'update' || o.merge ? { ...(bag[k] || {}), ...fields(bag[k], o.data) } : fields(null, o.data);
+        if (o.path.startsWith('holdings/') && bag[k].qty < 0) throw new Error('They no longer have that many. Some were returned or passed on meanwhile.');
+      }
+    } catch (e) { db = JSON.parse(before); throw e; }
+  };
   return {
     demo: true,
     onAuth(cb) { authCb = cb; cb(user); },
@@ -1114,27 +1446,22 @@ function makeDemoBackend() {
       Object.assign(r, clone(patch), { updatedAt: nowISO() }); emit();
     },
     async idToken() { return ''; },
-    async transition(id, action, extra, actor) {
-      const r = db.requests[id];
-      if (!r) throw new Error('That request no longer exists.');
-      const comps = {};
-      [...(r.items || []), ...((extra && extra.items) || [])].forEach(i => { if (db.components[i.componentId]) comps[i.componentId] = clone(db.components[i.componentId]); });
-      const { reqPatch, compPatches } = planTransition(clone(r), comps, action, extra, actor);
-      Object.assign(r, reqPatch);
-      for (const [cid, p] of Object.entries(compPatches)) Object.assign(db.components[cid], p, { updatedAt: nowISO() });
-      emit();
-    },
+    async txn(plan) { applyOps(await plan(async path => readDoc(path))); emit(); },
+    newId() { return uid(); },
     watchAdmins(cb) { return watch(() => cb(Object.entries(db.admins).map(([email, a]) => ({ email, ...clone(a) })))); },
     async addAdmin(email, actor) { db.admins[email] = { addedBy: actor, addedAt: nowISO() }; emit(); },
     async removeAdmin(email) { delete db.admins[email]; emit(); },
     watchPath(path, cb, filter) {
       return watch(() => cb(Object.entries(X()).filter(([p, d]) => parentOf(p) === path && (!filter || matchFilter(d, filter))).map(([p, d]) => ({ id: idOf(p), ...clone(d) }))));
     },
+    async queryPath(path, filter) {
+      return Object.entries(X()).filter(([p, d]) => parentOf(p) === path && (!filter || matchFilter(d, filter))).map(([p, d]) => ({ id: idOf(p), ...clone(d) }));
+    },
     async getPath(path) { const d = X()[path]; return d ? { id: idOf(path), ...clone(d) } : null; },
     async setPath(path, data, merge = false) { putX(path, data, merge); emit(); },
     async addPath(path, data) { const id = uid(); putX(`${path}/${id}`, data, false); emit(); return id; },
     async delPath(path) { delete X()[path]; emit(); },
-    async batchWrite(ops) { ops.forEach(o => (o.op === 'delete' ? delete X()[o.path] : putX(o.path, o.data, !!o.merge))); emit(); },
+    async batchWrite(ops) { applyOps(ops); emit(); },
     async getProfile(email) { return db.users[email] ? clone(db.users[email]) : null; },
     async saveProfile(email, p) { db.users[email] = { name: p.name, phone: p.phone || '', updatedAt: nowISO() }; emit(); },
     watchUsers(cb) { return watch(() => cb(clone(db.users))); },
@@ -1242,11 +1569,12 @@ const S = {
   reqType: 'component', draft: { title: '', message: '', neededBy: '' }, busy: false,
   editing: null, stash: null, // editing = { id } of a pending request loaded into the form
   priv: {}, reqPriv: {},       // core-team-only remarks on parts and requests
+  holdings: [], transfers: [], trPriv: {}, invCfg: {}, // custody: lots, hand-overs, inventory settings
+  custodyOff: false, custodyReady: false, requestsReady: false, migrated: new Set(),
   events: [], eventView: null, att: [], attUnsub: null, myAtt: {}, display: null, pendingCheckin: null,
   site: { settings: null, admin: null, team: [], projects: [], gallery: [] }, siteTab: 'team', galleryUpload: null,
   chat: { open: false, msgs: [], card: null, busy: false, mode: CONFIG.chatEndpoint ? 'ai' : 'basic' },
 };
-const username = email => String(email || '').split('@')[0];
 const isMobile = () => window.matchMedia('(max-width: 720px)').matches;
 const byName = (a, b) => a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' });
 const byNewest = (a, b) => String(b.createdAt).localeCompare(String(a.createdAt));
@@ -1430,6 +1758,7 @@ function requestCard(r, admin) {
   const meta = [
     r.neededBy ? `<span>Needed by ${fmtDay(r.neededBy)}</span>` : '',
     due,
+    r.type === 'component' && loanProgress(r) && !(admin && custodyOn()) ? `<span>${loanProgress(r)}</span>` : '',
     r.returnedAt ? `<span>Returned ${relTime(r.returnedAt)}</span>` : '',
     admin && r.handledBy ? `<span>Last updated by ${esc(personName(r.handledBy))}</span>` : '',
   ].join('');
@@ -1447,7 +1776,8 @@ function requestCard(r, admin) {
     if (OPEN_STATES.includes(r.status)) actions = (parts ? a('approve', 'Review and approve', 'primary') + a('revise', 'Edit parts') : a('approve', 'Accept', 'primary'))
       + (r.status === 'pending' ? a('review', 'Mark under review') : '') + a('reject', 'Reject', 'ghost') + mail + remark;
     else if (r.status === 'approved') actions = (parts ? a('issue', 'Hand over', 'primary') + a('revise', 'Edit allotment') + a('cancel', 'Cancel and release', 'ghost') : a('close', 'Mark resolved', 'primary') + a('cancel', 'Cancel', 'ghost')) + mail + remark;
-    else if (r.status === 'issued') actions = a('return', 'Mark returned', 'primary') + mail + remark;
+    else if (r.status === 'issued') actions = a('return', 'Record return', 'primary') + a('extend', 'Change return date')
+      + (custodyOn() ? `<button class="btn sm" data-act="req-pass" data-id="${esc(r.id)}">Record a hand-over</button>` : '') + mail + remark;
     else actions = mail + remark;
   } else if (r.status === 'pending') {
     actions = `<button class="btn sm" data-act="edit-own" data-id="${esc(r.id)}">Edit</button><button class="btn ghost sm" data-act="cancel-own" data-id="${esc(r.id)}">Cancel request</button>`;
@@ -1462,13 +1792,365 @@ function requestCard(r, admin) {
     ${r.message ? `<p class="req-msg">${esc(r.message)}</p>` : ''}
     ${changed ? `<p class="items-label">Asked for</p><ul class="req-items asked">${lineList(r.requestedItems)}</ul><p class="items-label">${['issued', 'closed'].includes(r.status) ? 'Given' : 'Allotted'}</p>` : ''}
     ${items.length ? `<ul class="req-items">${lineList(items)}</ul>` : ''}
+    ${admin && r.status === 'issued' && custodyOn() ? custodyBlock(r) : ''}
     ${meta ? `<div class="req-meta">${meta}</div>` : ''}
     ${!admin && r.status === 'reviewing' ? '<div class="note quiet">The core team is reviewing this, so it can’t be edited or cancelled from here. Message them if something needs to change.</div>' : ''}
     ${priv ? `<div class="note internal"><b>Core team only:</b> ${esc(priv)}</div>` : ''}
     ${r.adminNote ? `<div class="note"><b>${admin ? 'Note to requester:' : 'From the EHC core team:'}</b> ${esc(r.adminNote)}</div>` : ''}
     ${r.lossNote ? `<div class="note warn"><b>Not returned:</b> ${esc(r.lossNote)}</div>` : ''}
+    ${admin ? historyList(r) : ''}
     ${actions ? `<div class="req-actions">${actions}</div>` : ''}
   </article>`;
+}
+
+/* ---------- custody: lots, hand-overs, history ---------- */
+const meEmail = () => (S.user ? S.user.email : '');
+const lotsOfRequest = rid => S.holdings.filter(h => h.requestId === rid);
+// A loan's lots for display: the stored ones, or for loans handed over before custody existed, computed ones.
+function loanLots(r) {
+  if (r.custody) return lotsOfRequest(r.id);
+  return Object.entries(rootLots(r, r.id, r.issuedAt || r.updatedAt || '')).map(([id, h]) => ({ id, ...h, legacy: true }));
+}
+const liveLots = list => list.filter(h => h.status === 'active' && h.qty > 0);
+const nameOf = (email, fallback) => (email === meEmail() ? 'You' : personName(email, fallback || username(email)));
+const holderLabel = h => nameOf(h.holderEmail, h.holderName);
+const myLots = () => liveLots(S.holdings.filter(h => h.holderEmail === meEmail())).sort((a, b) => a.name.localeCompare(b.name) || String(a.createdAt).localeCompare(String(b.createdAt)));
+const incomingOffers = () => S.transfers.filter(t => t.toEmail === meEmail() && TRANSFER_OPEN.includes(t.status));
+const myOpenOffers = () => S.transfers.filter(t => t.fromEmail === meEmail() && TRANSFER_OPEN.includes(t.status));
+const waitsForClub = t => t.status === 'accepted' || (t.status === 'pending' && t.needsApproval && !t.approvedAt);
+const openTransfers = () => S.transfers.filter(t => TRANSFER_OPEN.includes(t.status)).sort(byNewest);
+const approvalMode = () => (APPROVAL_MODES.includes((S.invCfg || {}).forwardApproval) ? S.invCfg.forwardApproval : 'flagged');
+const custodyOn = () => !S.custodyOff;
+const loanProgress = r => { const total = returnableQty(r), back = total - outQtyOf(r); return back > 0 && r.status === 'issued' ? `${back} of ${total} back` : ''; };
+
+function transferState(t) {
+  const to = t.toEmail === meEmail() ? 'you' : nameOf(t.toEmail, t.toName);
+  switch (t.status) {
+    case 'pending': return t.needsApproval && !t.approvedAt ? `Waiting for ${to} to accept and the core team to approve` : `Waiting for ${to} to accept`;
+    case 'accepted': return 'Accepted. Waiting for the core team to confirm';
+    case 'done': return `Handed over${t.doneAt ? ' ' + relTime(t.doneAt) : ''}`;
+    case 'declined': return `${to === 'you' ? 'You' : to} declined`;
+    case 'cancelled': return 'Withdrawn';
+    case 'rejected': return 'Not approved by the core team';
+    default: return t.status;
+  }
+}
+
+// Every request change goes through here: one transaction reads the request, its parts and its lots.
+async function runTransition(id, action, extra = {}) {
+  const r0 = S.allRequests.find(x => x.id === id) || S.myRequests.find(x => x.id === id);
+  const parts = !r0 || r0.type === 'component';
+  const lotIds = custodyOn() && parts ? [...new Set([...lotsOfRequest(id).map(h => h.id), ...(r0 && !r0.custody ? Object.keys(rootLots(r0, id, '')) : [])])] : [];
+  const actor = S.user.email;
+  await B.txn(async get => {
+    const r = await get(`requests/${id}`);
+    if (!r) throw new Error('That request no longer exists.');
+    const comps = {};
+    for (const cid of new Set([...(r.items || []), ...(extra.items || [])].map(i => i.componentId).filter(Boolean))) {
+      const c = await get(`components/${cid}`);
+      if (c) comps[cid] = c;
+    }
+    const holds = {};
+    for (const hid of lotIds) { const h = await get(`holdings/${hid}`); if (h) holds[hid] = h; }
+    const { reqPatch, compPatches, holdPatches, holdCreates } = planTransition(r, comps, action, custodyOn() ? extra : { ...extra, noCustody: true }, actor, holds, id);
+    return [
+      ...Object.entries(compPatches).map(([cid, p]) => ({ op: 'update', path: `components/${cid}`, data: { ...p, updatedAt: nowISO() } })),
+      ...Object.entries(holdPatches).map(([hid, p]) => ({ op: 'update', path: `holdings/${hid}`, data: p })),
+      ...Object.entries(holdCreates).map(([hid, d]) => ({ op: 'set', path: `holdings/${hid}`, data: d })),
+      { op: 'update', path: `requests/${id}`, data: reqPatch },
+    ];
+  });
+}
+
+// Loans handed over before this update get their lots the first time an admin opens the app.
+let migrating = false;
+async function migrateOldLoans() {
+  if (migrating || !S.isAdmin || S.custodyOff || !S.custodyReady || !S.requestsReady) return;
+  const old = S.allRequests.filter(r => r.type === 'component' && r.status === 'issued' && !r.custody && !S.migrated.has(r.id));
+  if (!old.length) return;
+  migrating = true;
+  let n = 0;
+  for (const r of old) {
+    S.migrated.add(r.id);
+    try { await runTransition(r.id, 'migrate'); n++; } catch { /* another admin got there first, or it changed meanwhile */ }
+  }
+  migrating = false;
+  if (n) toast(`Set up ${plural(n, 'older loan')} for partial returns and hand-overs.`);
+}
+
+/* member side */
+function custodySections() {
+  if (S.custodyOff) return '';
+  const inc = incomingOffers(), lots = myLots();
+  // Open offers, plus answers from the last three days so the giver sees what happened.
+  const offers = [...myOpenOffers(), ...S.transfers.filter(t => t.fromEmail === meEmail() && ['done', 'declined', 'rejected'].includes(t.status)
+    && Date.now() - new Date(t.doneAt || t.decidedAt || t.updatedAt).getTime() < 3 * 864e5)];
+  const orphan = offers.filter(t => TRANSFER_OPEN.includes(t.status) && !lots.some(h => h.id === t.holdingId));
+  let html = '';
+  if (inc.length) html += `<h2 class="sec-title">Hand-overs for you <span class="count hot">${inc.length}</span></h2><div class="stack">${inc.map(offerCard).join('')}</div>`;
+  if (lots.length || orphan.length) {
+    html += `<h2 class="sec-title">Parts with you</h2>
+      <p class="hint tight">You’re responsible for these until they’re back at the EHC lab, or until someone you pass them to accepts them.</p>
+      <div class="lots">${lots.map(h => lotRow(h, offers.filter(t => t.holdingId === h.id))).join('')}${orphan.map(t => `<div class="lot"><div class="lot-offer">${offerLine(t)}</div></div>`).join('')}</div>`;
+  }
+  return html;
+}
+function offerLine(t) {
+  const open = TRANSFER_OPEN.includes(t.status);
+  const reply = t.status === 'rejected' ? t.clubNote : t.replyNote;
+  return `<span>${t.status === 'done' ? 'Passed' : 'Offered'} <b>${t.qty} × ${esc(t.name)}</b> to <b>${esc(nameOf(t.toEmail, t.toName))}</b>. ${esc(transferState(t))}.${reply ? ` “${esc(reply)}”` : ''}</span>${open ? `<button class="link" data-act="offer-cancel" data-id="${esc(t.id)}">Withdraw</button>` : ''}`;
+}
+function lotRow(h, offers = []) {
+  const over = h.dueDate && h.dueDate < localDate();
+  const from = h.fromEmail ? `From ${esc(nameOf(h.fromEmail, h.fromName))} ${relTime(h.createdAt)}` : `Issued to you ${relTime(h.createdAt)}`;
+  const due = h.dueDate ? (over ? `<span class="over">Overdue since ${fmtDay(h.dueDate)}</span>` : `Back by ${fmtDay(h.dueDate)}`) : '';
+  const offered = offers.filter(t => TRANSFER_OPEN.includes(t.status)).reduce((a, t) => a + t.qty, 0);
+  return `<article class="lot ${over ? 'overdue' : ''}">
+    <div class="lot-main"><b class="lot-qty">${h.qty}×</b><div class="lot-text"><div class="lot-name">${esc(h.name)}</div>
+      <small>${[from, due].filter(Boolean).join(' · ')}</small>${h.note ? `<small class="lot-note">“${esc(h.note)}”</small>` : ''}</div>
+      <button class="btn sm" data-act="lot-pass" data-id="${esc(h.id)}" ${offered >= h.qty ? 'disabled title="All of these are already offered to someone"' : ''}>Pass on</button></div>
+    ${offers.map(t => `<div class="lot-offer ${TRANSFER_OPEN.includes(t.status) ? '' : 'settled'}">${offerLine(t)}</div>`).join('')}
+  </article>`;
+}
+function offerCard(t) {
+  const from = nameOf(t.fromEmail, t.fromName);
+  const club = t.needsApproval ? (t.approvedAt ? '<span>Approved by the core team</span>' : '<span>The core team approves this part too</span>') : '';
+  return `<article class="req handover">
+    <header class="req-head"><span class="pill approved">Hand-over</span><span title="${esc(new Date(t.createdAt).toLocaleString('en-IN'))}">${relTime(t.createdAt)}</span></header>
+    <h3 class="req-title">${t.qty} × ${esc(t.name)}</h3>
+    <p class="req-who">From <b>${esc(from)}</b> <span class="muted">${esc(username(t.fromEmail))}</span></p>
+    ${t.note ? `<div class="note"><b>${esc(firstName(from))} wrote:</b> ${esc(t.note)}</div>` : ''}
+    <div class="req-meta">${t.dueDate ? `<span>Due back at the lab by ${fmtDay(t.dueDate)}</span>` : ''}${club}</div>
+    ${t.status === 'accepted' ? '<div class="note quiet">You’ve accepted. The core team confirms it next; until then the parts stay on the giver’s name.</div>' : ''}
+    <div class="req-actions">${t.status === 'pending' ? `<button class="btn sm primary" data-act="offer-answer" data-a="accept" data-id="${esc(t.id)}">Accept</button>` : ''}<button class="btn sm ghost" data-act="offer-answer" data-a="decline" data-id="${esc(t.id)}">Decline</button></div>
+  </article>`;
+}
+function passDialog(hid) {
+  const h = S.holdings.find(x => x.id === hid);
+  if (!h) return;
+  const offered = myOpenOffers().filter(t => t.holdingId === hid).reduce((a, t) => a + t.qty, 0);
+  const max = h.qty - offered;
+  const comp = compById(h.componentId);
+  const club = needsClubApproval(approvalMode(), comp);
+  openDialog({
+    title: 'Pass on', confirm: 'Send hand-over',
+    body: `<p><b>${esc(h.name)}</b>: you have ${h.qty}${offered ? `, ${offered} already offered to someone` : ''}.</p>
+      <div class="row2"><div class="field"><label for="d-to">Their student ID</label><input id="d-to" name="to" required maxlength="80" autocomplete="off" placeholder="e.g. 202501101" inputmode="text"><small>Or their ${esc(domainsText())} email.</small></div>
+      <div class="field"><label for="d-qty">How many</label><input id="d-qty" name="qty" type="number" min="1" max="${max}" step="1" value="${max}" required inputmode="numeric"></div></div>
+      <div class="field"><label for="d-note">Comment (optional)</label><textarea id="d-note" name="note" rows="3" maxlength="500" placeholder="e.g. For the line follower; bring them back to me after Friday’s demo."></textarea><small>They and the core team see this. It stays in the part’s history.</small></div>
+      <p class="muted small">They have to accept before the parts are theirs to return${club ? ', and the core team approves this part too' : ''}. Until then you’re still responsible.${h.dueDate ? ` Due back at the lab by ${fmtDay(h.dueDate)}.` : ''}</p>`,
+    onConfirm: async fd => {
+      const qty = Number(fd.get('qty'));
+      if (qty > max) throw new Error(`You can offer ${max} more.`);
+      const t = planOffer(h, hid, comp, approvalMode(), { to: fd.get('to'), qty, note: fd.get('note') }, meEmail(), (S.profile && S.profile.name) || '');
+      await B.addPath('transfers', t);
+      toast(`Sent. ${username(t.toEmail)} sees it under My requests when they sign in.`);
+    },
+  });
+}
+function answerDialog(tid, answer) {
+  const t = S.transfers.find(x => x.id === tid);
+  if (!t) return;
+  const from = nameOf(t.fromEmail, t.fromName);
+  const accept = answer === 'accept';
+  openDialog({
+    title: accept ? 'Accept hand-over' : 'Decline hand-over', confirm: accept ? 'Accept' : 'Decline', danger: !accept,
+    body: `<p><b>${t.qty} × ${esc(t.name)}</b> from ${esc(from)}.${accept ? ` Accept only once you have them in hand: from then on you’re responsible for returning them${t.dueDate ? ` by ${fmtDay(t.dueDate)}` : ''}.` : ' They stay with ' + esc(firstName(from)) + '.'}</p>
+      <div class="field"><label for="d-note">Reply (optional)</label><textarea id="d-note" name="note" rows="2" maxlength="500" placeholder="${accept ? 'e.g. Got both, thanks' : 'e.g. I already have one'}"></textarea><small>${esc(firstName(from))} and the core team see this.</small></div>`,
+    onConfirm: async fd => {
+      const d = { note: fd.get('note') };
+      const name = (S.profile && S.profile.name) || '';
+      const ops = planAnswer(t, tid, answer, meEmail(), name, d);
+      try { await B.batchWrite(ops); }
+      catch (e) {
+        // The direct move needs the newest database rules. If they refuse it, record the acceptance and let the core team confirm.
+        if (!(accept && ops.length > 1 && String(e.code || '').includes('permission-denied'))) throw e;
+        await B.batchWrite(planAnswer(t, tid, answer, meEmail(), name, { ...d, confirm: false }));
+        toast('Accepted. The core team will confirm the hand-over.');
+        return;
+      }
+      toast(!accept ? 'Declined.' : ops.length > 1 ? `Done. ${t.qty} × ${t.name} ${t.qty === 1 ? 'is' : 'are'} now on your name.` : 'Accepted. The core team approves it next.');
+    },
+  });
+}
+
+/* core-team side */
+function custodyBlock(r) {
+  const lots = loanLots(r);
+  const live = liveLots(lots).sort((a, b) => a.name.localeCompare(b.name) || String(a.createdAt).localeCompare(String(b.createdAt)));
+  const offers = S.transfers.filter(t => t.requestId === r.id && TRANSFER_OPEN.includes(t.status));
+  const progress = loanProgress(r);
+  const rows = live.map(h => `<li><b>${h.qty}×</b> ${esc(h.name)} <span class="muted">with</span> <b>${esc(holderLabel(h))}</b>${h.fromEmail ? ` <span class="muted">from ${esc(nameOf(h.fromEmail, h.fromName))}, ${relTime(h.createdAt)}</span>` : ''}</li>`).join('')
+    + offers.map(t => `<li class="pend"><b>${t.qty}×</b> ${esc(t.name)} <span class="muted">offered by</span> ${esc(nameOf(t.fromEmail, t.fromName))} <span class="muted">to</span> ${esc(nameOf(t.toEmail, t.toName))}<span class="muted">. ${esc(transferState(t))}</span></li>`).join('');
+  if (!rows) return '';
+  return `<p class="items-label">Who has them now${progress ? ` · ${progress}` : ''}</p><ul class="holders">${rows}</ul>`;
+}
+function historyList(r) {
+  const h = r.history || [];
+  if (h.length < 2) return '';
+  const label = s => ({ pending: 'Requested', reviewing: 'Under review', approved: 'Approved', issued: 'Out on loan', closed: 'Closed', rejected: 'Rejected', cancelled: 'Cancelled' }[s] || s);
+  return `<details class="hist"><summary>History (${h.length})</summary><ol>${h.slice().reverse().map(e => `<li><span class="muted">${esc(new Date(e.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</span> <b>${esc(e.change ? cap(e.change) : label(e.status))}</b> <span class="muted">by ${esc(nameOf(e.by))}</span>${e.note ? `<br><span class="hist-note">${esc(e.note)}</span>` : ''}</li>`).join('')}</ol></details>`;
+}
+const cap = s => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+function transferCard(t) {
+  const club = waitsForClub(t);
+  const pill = club ? ['pending', t.status === 'accepted' ? 'Confirm' : 'Approve'] : ['approved', 'With the receiver'];
+  const req = S.allRequests.find(r => r.id === t.requestId);
+  const priv = S.trPriv[t.id] && S.trPriv[t.id].remark;
+  const b = (a, text, kind = '') => `<button class="btn sm ${kind}" data-act="tr-action" data-a="${a}" data-id="${esc(t.id)}">${text}</button>`;
+  const actions = (t.status === 'accepted' ? b('approve', 'Confirm hand-over', 'primary')
+    : club ? b('approve', 'Approve', 'primary') : b('complete', 'Mark handed over'))
+    + b('reject', 'Stop it', 'ghost') + `<button class="btn ghost sm" data-act="tr-remark" data-id="${esc(t.id)}">${priv ? 'Edit remark' : 'Add remark'}</button>`;
+  return `<article class="req handover ${club ? 'pending' : 'approved'}">
+    <header class="req-head"><span class="pill ${pill[0]}">${pill[1]}</span><span>Hand-over</span>${req ? `<span>Loan #${shortId(req.id)}</span>` : ''}<span title="${esc(new Date(t.createdAt).toLocaleString('en-IN'))}">${relTime(t.createdAt)}</span></header>
+    <h3 class="req-title">${t.qty} × ${esc(t.name)}</h3>
+    <p class="req-who"><b>${esc(nameOf(t.fromEmail, t.fromName))}</b> → <b>${esc(nameOf(t.toEmail, t.toName))}</b> <span class="muted">${esc(t.toEmail)}</span></p>
+    <div class="req-meta"><span>${esc(transferState(t))}</span>${t.dueDate ? `<span>Loan due ${fmtDay(t.dueDate)}</span>` : ''}${t.needsApproval ? '<span>Part needs approval</span>' : ''}</div>
+    ${t.note ? `<div class="note"><b>Comment from ${esc(firstName(nameOf(t.fromEmail, t.fromName)))}:</b> ${esc(t.note)}</div>` : ''}
+    ${t.replyNote ? `<div class="note"><b>Reply:</b> ${esc(t.replyNote)}</div>` : ''}
+    ${priv ? `<div class="note internal"><b>Core team only:</b> ${esc(priv)}</div>` : ''}
+    <div class="req-actions">${actions}</div>
+  </article>`;
+}
+function transferActionDialog(tid, action) {
+  const t = S.transfers.find(x => x.id === tid);
+  if (!t) return;
+  const who = `${t.qty} × ${esc(t.name)} from <b>${esc(nameOf(t.fromEmail, t.fromName))}</b> to <b>${esc(nameOf(t.toEmail, t.toName))}</b>`;
+  const intro = {
+    approve: t.status === 'accepted' ? `<p>${who}. ${esc(firstName(nameOf(t.toEmail, t.toName)))} has accepted; confirming moves the parts onto their name.</p>` : `<p>${who}. Approving lets it go through as soon as the receiver accepts.</p>`,
+    complete: `<p>${who}. Use this when you saw the hand-over happen and the receiver can’t accept it themselves. The parts move onto their name now.</p>`,
+    reject: `<p>${who}. The parts stay with the giver.</p>`,
+  }[action];
+  const label = { approve: t.status === 'accepted' ? 'Confirm hand-over' : 'Approve', complete: 'Mark handed over', reject: 'Stop hand-over' }[action];
+  openDialog({
+    title: label, confirm: label, danger: action === 'reject',
+    body: `${intro}<div class="field"><label for="d-note">Note (optional)</label><textarea id="d-note" name="note" rows="2" maxlength="500" ${action === 'reject' ? 'placeholder="e.g. Return it to the lab first; we’ll re-issue it to them."' : ''}></textarea><small>Both of them see this.</small></div>${trRemarkField(tid)}`,
+    onConfirm: async fd => {
+      const d = { note: fd.get('note'), toName: (S.users[t.toEmail] || {}).name || '' };
+      await B.txn(async get => {
+        const cur = await get(`transfers/${tid}`);
+        const lot = cur ? await get(`holdings/${cur.holdingId}`) : null;
+        return planTransferAction(cur, tid, lot, action, d, S.user.email);
+      });
+      await saveTrRemark(tid, fd);
+      toast(action === 'reject' ? 'Hand-over stopped.' : action === 'approve' && t.status !== 'accepted' ? 'Approved. It completes when they accept.' : 'Done. The parts are on the receiver’s name.');
+    },
+  });
+}
+function trRemarkField(tid) {
+  const cur = (S.trPriv[tid] && S.trPriv[tid].remark) || '';
+  return `<div class="field"><label for="d-remark">Remark (core team only, optional)</label><textarea id="d-remark" name="remark" rows="2" maxlength="1000">${esc(cur)}</textarea></div>`;
+}
+async function saveTrRemark(tid, fd) {
+  if (!fd.has('remark')) return;
+  const next = String(fd.get('remark') || '').trim();
+  if (next !== ((S.trPriv[tid] && S.trPriv[tid].remark) || '')) await B.setPath(`transferPrivate/${tid}`, { remark: next, by: S.user.email, updatedAt: SERVER_TIME }, true);
+}
+// The core team records a hand-over that already happened (someone passed parts on without the app).
+function adminPassDialog(rid) {
+  const r = S.allRequests.find(x => x.id === rid);
+  if (!r) return;
+  const live = liveLots(loanLots(r));
+  if (!live.length) { toast('Nothing from this loan is out.', 'err'); return; }
+  openDialog({
+    title: 'Record a hand-over', confirm: 'Record hand-over',
+    body: `<p>For parts that already changed hands. It’s recorded straight away, without the receiver accepting.</p>
+      <div class="field"><label for="d-lot">Parts</label><select id="d-lot" name="lot">${live.map(h => `<option value="${esc(h.id)}">${esc(h.name)}: ${h.qty} with ${esc(holderLabel(h))}</option>`).join('')}</select></div>
+      <div class="row2"><div class="field"><label for="d-to">Now with (student ID or email)</label><input id="d-to" name="to" required maxlength="80" autocomplete="off" list="d-people"><datalist id="d-people">${Object.entries(S.users).map(([e, u]) => `<option value="${esc(e)}">${esc(u.name)}</option>`).join('')}</datalist></div>
+      <div class="field"><label for="d-qty">How many</label><input id="d-qty" name="qty" type="number" min="1" step="1" value="1" required inputmode="numeric"></div></div>
+      <div class="field"><label for="d-note">Comment (optional)</label><textarea id="d-note" name="note" rows="2" maxlength="500"></textarea><small>Both of them see this in the part’s history.</small></div>${trRemarkField('')}`,
+    onConfirm: async fd => {
+      const hid = String(fd.get('lot'));
+      const legacyLot = live.find(h => h.id === hid);
+      if (legacyLot && legacyLot.legacy) await runTransition(rid, 'migrate').catch(() => {});
+      const tid = B.newId('transfers');
+      const d = { to: fd.get('to'), qty: fd.get('qty'), note: fd.get('note') };
+      const names = Object.fromEntries(Object.entries(S.users).map(([e, u]) => [e, u.name]));
+      await B.txn(async get => planRecordedHandover(await get(`holdings/${hid}`), hid, d, S.user.email, tid, names));
+      await saveTrRemark(tid, fd);
+      toast('Hand-over recorded.');
+    },
+  });
+}
+
+// A part's full custody history: one tree per loan, plus a dated log, with an Excel export.
+async function partHistoryDialog(cid) {
+  const c = compById(cid);
+  openDialog({ title: c ? c.name : 'Part history', confirm: null, dismiss: 'Close', wide: true, body: '<p class="muted">Loading the history…</p>' });
+  let lots, transfers;
+  try { [lots, transfers] = await Promise.all([B.queryPath('holdings', ['componentId', '==', cid]), B.queryPath('transfers', ['componentId', '==', cid])]); }
+  catch (e) { const b = $('#dlg .dlg-body'); if (b) b.innerHTML = `<p class="alert">${esc(friendly(e))}</p>`; return; }
+  if (!$('#dlg').open) return; // closed while loading
+  const log = custodyLog(lots, transfers);
+  const byRoot = new Map();
+  lots.forEach(h => { if (!byRoot.has(h.rootId)) byRoot.set(h.rootId, []); byRoot.get(h.rootId).push(h); });
+  const roots = [...byRoot.entries()].map(([rootId, list]) => ({ rootId, list, root: list.find(h => h.id === rootId) || list[0] }))
+    .sort((a, b) => String(b.root.createdAt).localeCompare(String(a.root.createdAt)));
+  const node = h => {
+    const kids = byRootChildren(h, lots);
+    const ret = returnedOf(h), lost = lostOf(h), passed = passedOf(h);
+    const bits = [ret ? `returned ${ret}` : '', lost ? `lost ${lost}` : '', passed ? `passed on ${passed}` : '', h.qty ? `<b>has ${h.qty} now</b>` : ''].filter(Boolean).join(', ');
+    return `<li><div class="node"><b>${esc(holderLabel(h))}</b> <span class="muted">got ${h.originalQty} on ${esc(shortDay(h.createdAt))}${h.fromEmail ? ` from ${esc(nameOf(h.fromEmail, h.fromName))}` : ' from the club'}</span>${bits ? `<div class="node-bits">${bits}</div>` : ''}${h.note ? `<div class="node-note">“${esc(h.note)}”</div>` : ''}</div>${kids.length ? `<ul>${kids.map(node).join('')}</ul>` : ''}</li>`;
+  };
+  const trees = roots.map(({ root, list }) => {
+    const r = S.allRequests.find(x => x.id === root.requestId);
+    const out = list.reduce((a, h) => a + (h.status === 'active' ? h.qty : 0), 0);
+    return `<section class="tree"><h3>Loan #${shortId(root.requestId)}${r ? `: ${esc(r.title)}` : ''} <span class="muted">${out ? `${out} out` : 'all back'}</span></h3><ul class="tree-l">${node(root)}</ul></section>`;
+  }).join('');
+  const body = `${c ? `<p>${c.totalQty} in total, ${c.totalQty - c.availableQty} out or set aside now. Each block is one loan; indented names got their parts from the name above.</p>` : ''}
+    ${trees || '<p class="muted">This part hasn’t been on loan since partial returns and hand-overs were added.</p>'}
+    ${log.length ? `<h3 class="sec-title small">Log</h3><div class="table-wrap"><table class="tbl log"><thead><tr><th>When</th><th>What happened</th><th>Note</th></tr></thead><tbody>${log.map(e => `<tr><td class="when">${esc(new Date(e.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' }))}</td><td>${esc(e.text)}</td><td>${esc(e.note || '')}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+  const name = c ? c.name : cid;
+  openDialog({
+    title: name, confirm: log.length ? 'Download Excel' : null, dismiss: 'Close', wide: true, body,
+    onConfirm: () => {
+      downloadBlob(xlsxBlob('History', [['When', 'Event', 'Part', 'Qty', 'From', 'To / holder', 'Loan', 'Note', 'Recorded by'],
+        ...log.map(e => [new Date(e.at).toLocaleString('en-IN'), e.kind, name, e.qty, e.from || '', e.to || '', e.loan ? '#' + shortId(e.loan) : '', e.note || '', e.by ? nameOf(e.by) : ''])]),
+        `ehc-history-${name.replace(/[^\w]+/g, '-').toLowerCase()}-${localDate()}.xlsx`);
+      return KEEP_OPEN;
+    },
+  });
+}
+const shortDay = iso => (iso ? new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+const byRootChildren = (h, lots) => lots.filter(x => x.parentId === h.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+function custodyLog(lots, transfers) {
+  const ev = [];
+  const who = (email, fallback) => nameOf(email, fallback);
+  for (const h of lots) {
+    if (!h.parentId) ev.push({ at: h.createdAt, kind: 'Issued', qty: h.originalQty, to: who(h.holderEmail, h.holderName), loan: h.requestId, text: `Issued ${h.originalQty} to ${who(h.holderEmail, h.holderName)} (loan #${shortId(h.requestId)})` });
+    for (const x of h.returns || []) {
+      const parts = [x.back ? `returned ${x.back}` : '', x.lost ? `${x.lost} lost or broken` : ''].filter(Boolean).join(', ');
+      ev.push({ at: x.at, kind: x.lost && !x.back ? 'Lost' : 'Returned', qty: (x.back || 0) + (x.lost || 0), from: who(h.holderEmail, h.holderName), loan: h.requestId, note: x.note, by: x.by, text: `${who(h.holderEmail, h.holderName)}: ${parts}` });
+    }
+  }
+  for (const t of transfers) {
+    const from = who(t.fromEmail, t.fromName), to = who(t.toEmail, t.toName);
+    const base = { qty: t.qty, from, to, loan: t.requestId };
+    ev.push({ ...base, at: t.createdAt, kind: t.recordedBy ? 'Hand-over recorded' : 'Offered', note: t.note, by: t.recordedBy || t.fromEmail, text: t.recordedBy ? `${from} passed ${t.qty} to ${to} (recorded by the core team)` : `${from} offered ${t.qty} to ${to}` });
+    if (t.approvedAt && !t.recordedBy) ev.push({ ...base, at: t.approvedAt, kind: 'Approved', by: t.approvedBy, text: `Core team approved ${from} → ${to}`, note: t.clubNote });
+    if (t.status === 'done' && !t.recordedBy) ev.push({ ...base, at: t.doneAt || t.updatedAt, kind: 'Handed over', note: t.replyNote, text: `${to} accepted ${t.qty} from ${from}` });
+    if (['declined', 'cancelled', 'rejected'].includes(t.status)) ev.push({ ...base, at: t.decidedAt || t.updatedAt, kind: cap(t.status), note: t.status === 'declined' ? t.replyNote : t.clubNote, by: t.decidedBy, text: { declined: `${to} declined ${from}’s offer`, cancelled: `${from} withdrew the offer to ${to}`, rejected: `Core team stopped ${from} → ${to}` }[t.status] });
+  }
+  return ev.filter(e => e.at).sort((a, b) => String(b.at).localeCompare(String(a.at)));
+}
+
+/* settings: who approves hand-overs */
+function handoverSettings() {
+  const mode = approvalMode();
+  const flagged = S.components.filter(c => c.forwardApproval).length;
+  const pricey = S.components.filter(c => !c.forwardApproval && c.kind !== 'consumable' && Number((S.priv[c.id] || {}).rate) >= 1000);
+  const opt = (v, title, sub) => `<label class="radio-line"><input type="radio" name="mode" value="${v}" ${mode === v ? 'checked' : ''}><span><b>${title}</b><small>${sub}</small></span></label>`;
+  return `<section class="settings-box">
+    <h2 class="sec-title">Passing parts on</h2>
+    <p class="hint tight">Members can pass parts they hold to someone else. The receiver always has to accept, and the giver stays responsible until they do. Choose when the core team has to approve as well.</p>
+    ${S.custodyOff ? '<p class="warnline">Switched off until the new database rules are deployed: <code>firebase deploy --only firestore:rules</code></p>' : ''}
+    <form data-form="handover-mode" class="radios">
+      ${opt('flagged', 'Only for parts marked “needs approval”', `${plural(flagged, 'part is', 'parts are')} marked now. Tick it in a part’s Edit dialog.`)}
+      ${opt('always', 'Always', 'Every hand-over waits for one of you. Expect people to swap parts anyway and tell you later.')}
+      ${opt('never', 'Never', 'The receiver accepting is enough. You still see every hand-over in the part’s history.')}
+      <div class="form-actions"><button class="btn primary sm" type="submit">Save</button>${pricey.length ? `<button class="btn ghost sm" type="button" data-act="flag-pricey">Mark the ${plural(pricey.length, 'part')} worth ₹1,000 or more</button>` : ''}</div>
+    </form>
+  </section>`;
 }
 
 /* ---------- views ---------- */
@@ -1552,9 +2234,12 @@ function requestView() {
 
 function mineView() {
   const list = S.myRequests;
+  const custody = custodySections();
   return `<section class="view narrow">
-    <div class="view-head"><div><h1 class="title">My requests</h1><p class="sub">Everything you’ve asked the core team for, newest first.</p></div>
+    <div class="view-head"><div><h1 class="title">My requests</h1><p class="sub">Parts on your name, hand-overs waiting for you, and everything you’ve asked the core team for.</p></div>
       <div class="head-actions"><button class="btn primary sm" data-act="nav" data-view="request">New request</button></div></div>
+    ${custody}
+    ${custody ? '<h2 class="sec-title">Your requests</h2>' : ''}
     ${list.length ? `<div class="stack">${list.map(r => requestCard(r, false)).join('')}</div>` : emptyState('No requests yet.', 'Borrow parts or ask the core team for help. It all shows up here.')}
   </section>`;
 }
@@ -1567,16 +2252,24 @@ const QUEUE_FILTERS = [
   ['done', 'Closed', r => ['closed', 'rejected', 'cancelled'].includes(r.status)],
   ['all', 'All', () => true],
 ];
-const QUEUE_EMPTY = { pending: 'Nothing waiting on you.', approved: 'Nobody is waiting to pick anything up.', issued: 'Nothing is out on loan.', overdue: 'Nothing is overdue.', done: 'No closed requests yet.', all: 'No requests yet.' };
+const QUEUE_EMPTY = { pending: 'Nothing waiting on you.', approved: 'Nobody is waiting to pick anything up.', issued: 'Nothing is out on loan.', overdue: 'Nothing is overdue.', done: 'No closed requests yet.', all: 'No requests yet.', handovers: 'No hand-overs in progress.' };
 function queueView() {
   const counts = Object.fromEntries(QUEUE_FILTERS.map(([k, , fn]) => [k, S.allRequests.filter(fn).length]));
+  const tr = openTransfers();
+  const club = tr.filter(waitsForClub).length;
+  const handovers = S.queueFilter === 'handovers' && custodyOn();
   const f = QUEUE_FILTERS.find(x => x[0] === S.queueFilter) || QUEUE_FILTERS[0];
-  const list = S.allRequests.filter(f[2]);
+  const list = handovers ? [] : S.allRequests.filter(f[2]);
+  const chip = (k, label, n, cls = '') => `<button class="chip ${S.queueFilter === k ? 'on' : ''} ${cls}" data-act="queue-filter" data-f="${k}">${label}<span class="chip-n">${n}</span></button>`;
+  const body = handovers
+    ? (tr.length ? `<div class="stack">${tr.sort((a, b) => waitsForClub(b) - waitsForClub(a)).map(transferCard).join('')}</div>` : emptyState(QUEUE_EMPTY.handovers, 'When members pass parts to each other, the ones waiting for you show up here.'))
+    : list.length ? `<div class="stack">${list.map(r => requestCard(r, true)).join('')}</div>` : emptyState(QUEUE_EMPTY[f[0]]);
   return `<section class="view narrow">
     <div class="view-head"><div><h1 class="title">Queue</h1><p class="sub">Approving a parts request sets the stock aside immediately. It goes back on the shelf if you cancel.</p></div>
-      <div class="head-actions"><button class="btn ghost sm" data-act="export" data-what="requests">Export requests</button></div></div>
-    <div class="chips scroll">${QUEUE_FILTERS.map(([k, label]) => `<button class="chip ${S.queueFilter === k ? 'on' : ''} ${k === 'overdue' && counts[k] ? 'alarm' : ''}" data-act="queue-filter" data-f="${k}">${label}<span class="chip-n">${counts[k]}</span></button>`).join('')}</div>
-    ${list.length ? `<div class="stack">${list.map(r => requestCard(r, true)).join('')}</div>` : emptyState(QUEUE_EMPTY[f[0]])}
+      <div class="head-actions"><button class="btn ghost sm" data-act="export" data-what="requests">Export requests</button>${custodyOn() ? '<button class="btn ghost sm" data-act="export" data-what="holders">Who has what</button>' : ''}</div></div>
+    ${S.custodyOff ? '<p class="warnline">Partial returns and hand-overs are off: the database rules for them aren’t deployed yet. Run <code>firebase deploy --only firestore:rules</code>, then reload. Until then, returns are recorded all at once, the old way.</p>' : ''}
+    <div class="chips scroll">${QUEUE_FILTERS.map(([k, label]) => chip(k, label, counts[k], k === 'overdue' && counts[k] ? 'alarm' : '')).join('')}${custodyOn() ? chip('handovers', 'Hand-overs', tr.length, club ? 'alarm' : '') : ''}</div>
+    ${body}
   </section>`;
 }
 
@@ -1589,10 +2282,10 @@ function stockView() {
     const out = c.totalQty - c.availableQty;
     const pv = S.priv[c.id] || {};
     return `<tr>
-      <td><div class="tbl-name">${esc(c.name)}</div>${c.notes ? `<small>${esc(c.notes)}</small>` : ''}${pv.remarks ? `<small class="remark">${esc(pv.remarks)}</small>` : ''}${tagChips(c, false)}</td>
+      <td><div class="tbl-name">${esc(c.name)}${c.forwardApproval ? ' <span class="tag" title="Passing it on needs core-team approval">Approval</span>' : ''}</div>${c.notes ? `<small>${esc(c.notes)}</small>` : ''}${pv.remarks ? `<small class="remark">${esc(pv.remarks)}</small>` : ''}${tagChips(c, false)}</td>
       <td class="cat-cell">${esc(c.category)}</td><td data-label="At">${locLink(c, '<span class="muted">Not set</span>')}</td><td>${kindTag(c.kind)}</td>
       <td class="num ${c.availableQty <= 0 ? 'zero' : ''}" data-label="Available">${c.availableQty}</td><td class="num" data-label="Total">${c.totalQty}</td><td class="num ${out ? 'out' : ''}" data-label="Out">${out}</td><td class="num" data-label="Rate">${pv.rate != null && pv.rate !== '' ? '₹' + Number(pv.rate).toLocaleString('en-IN') : '<span class="muted">–</span>'}</td>
-      <td><div class="row-actions"><button class="btn ghost sm" data-act="comp-edit" data-id="${esc(c.id)}">Edit</button><button class="btn ghost sm" data-act="comp-del" data-id="${esc(c.id)}" aria-label="Delete ${esc(c.name)}">Delete</button></div></td>
+      <td><div class="row-actions"><button class="btn ghost sm" data-act="comp-history" data-id="${esc(c.id)}" aria-label="History of ${esc(c.name)}">History</button><button class="btn ghost sm" data-act="comp-edit" data-id="${esc(c.id)}">Edit</button><button class="btn ghost sm" data-act="comp-del" data-id="${esc(c.id)}" aria-label="Delete ${esc(c.name)}">Delete</button></div></td>
     </tr>`;
   }).join('');
   return `<section class="view">${stockSubnav()}
@@ -1641,6 +2334,7 @@ function adminsView() {
     <ul class="people">${list.map(a => `<li><span class="avatar" aria-hidden="true">${esc(initials(personName(a.email, ''), a.email))}</span>
       <div class="grow"><div class="em">${esc(S.users[a.email] ? personName(a.email) : a.email)}${a.email === me ? '<span class="tag">You</span>' : ''}</div><small>${S.users[a.email] ? `${esc(a.email)}. ` : ''}${a.addedAt ? `Added ${relTime(a.addedAt)}` : ''}${a.addedBy && a.addedBy !== 'setup' && a.addedBy !== 'bootstrap' ? ` by ${esc(personName(a.addedBy))}` : ''}</small></div>
       ${a.email !== me ? `<button class="btn ghost sm" data-act="admin-remove" data-email="${esc(a.email)}">Remove</button>` : ''}</li>`).join('')}</ul>
+    ${handoverSettings()}
   </section>`;
 }
 
@@ -1687,8 +2381,8 @@ function setupView() {
 
 function tabsHTML() {
   const cart = Object.keys(S.cart).length;
-  const active = S.myRequests.filter(r => ['pending', 'approved', 'issued'].includes(r.status)).length;
-  const pend = S.allRequests.filter(r => r.status === 'pending').length;
+  const active = S.myRequests.filter(r => ['pending', 'approved', 'issued'].includes(r.status)).length + incomingOffers().length;
+  const pend = S.allRequests.filter(r => r.status === 'pending').length + S.transfers.filter(waitsForClub).length;
   const live = S.events.filter(e => e.attendanceOpen).length;
   const isOn = v => S.view === v || (v === 'stock' && S.view === 'locations');
   const t = (v, label, count = 0, hot = false) => `<button class="tab ${isOn(v) ? 'on' : ''}" data-act="nav" data-view="${v}" ${isOn(v) ? 'aria-current="page"' : ''}>${label}${count ? `<span class="count ${hot ? 'hot' : ''}">${count}</span>` : ''}</button>`;
@@ -1701,8 +2395,8 @@ function meHTML() {
 }
 function bottomNavHTML() {
   const cart = Object.keys(S.cart).length;
-  const active = S.myRequests.filter(r => ['pending', 'approved', 'issued'].includes(r.status)).length;
-  const pend = S.allRequests.filter(r => r.status === 'pending').length;
+  const active = S.myRequests.filter(r => ['pending', 'approved', 'issued'].includes(r.status)).length + incomingOffers().length;
+  const pend = S.allRequests.filter(r => r.status === 'pending').length + S.transfers.filter(waitsForClub).length;
   const b = (v, label, icon, n = 0) => `<button class="bn ${S.view === v && !S.chat.open ? 'on' : ''}" data-act="nav" data-view="${v}" ${S.view === v ? 'aria-current="page"' : ''}>${icon}<span>${label}</span>${n ? `<i class="bn-n">${n}</i>` : ''}</button>`;
   const ask = `<button class="bn ${S.chat.open ? 'on' : ''}" data-act="chat-open">${ICON_CHAT}<span>Ask</span></button>`;
   const live = S.events.filter(e => e.attendanceOpen).length;
@@ -1716,7 +2410,7 @@ function moreSheet() {
   const item = (v, label, sub) => `<button type="button" class="sheet-item ${S.view === v ? 'on' : ''}" data-act="nav" data-view="${v}"><b>${label}</b><small>${sub}</small></button>`;
   openDialog({
     title: 'More', confirm: null, dismiss: 'Close',
-    body: `<div class="sheet">${item('request', S.editing ? 'Edit request' : 'New request', cart ? `${plural(cart, 'part')} waiting` : 'Borrow parts or ask for help')}${item('mine', 'My requests', 'What you’ve asked for')}${item('stock', 'Stock', 'Add, edit and import parts')}${item('locations', 'Locations', 'Cabinet and shelf photos')}${item('website', 'Website', 'Team, projects, gallery, visibility')}${item('admins', 'Admins', 'Who runs the inventory')}
+    body: `<div class="sheet">${item('request', S.editing ? 'Edit request' : 'New request', cart ? `${plural(cart, 'part')} waiting` : 'Borrow parts or ask for help')}${item('mine', 'My requests', incomingOffers().length ? `${plural(incomingOffers().length, 'hand-over')} waiting for you` : 'Parts with you, what you’ve asked for')}${item('stock', 'Stock', 'Add, edit and import parts')}${item('locations', 'Locations', 'Cabinet and shelf photos')}${item('website', 'Website', 'Team, projects, gallery, visibility')}${item('admins', 'Admins', 'Who runs the inventory')}
       <button type="button" class="sheet-item" data-act="profile-edit"><b>Your details</b><small>${esc(S.profile ? S.profile.name : '')}, sign out</small></button></div>`,
   });
 }
@@ -1891,7 +2585,7 @@ function openActionDialog(id, action) {
   const parts = r.type === 'component';
   const who = personName(r.requesterEmail, r.requesterName);
   const first = esc(looksLikeId(who) ? 'the requester' : firstName(who));
-  let title, body, confirm, danger = false, dismissLabel = 'Cancel', alt = null, ed = null, extra = () => ({});
+  let title, body, confirm, danger = false, dismissLabel = 'Cancel', alt = null, ed = null, extra = () => ({}), wire = null, wide = false;
   const editorBox = '<div id="allot-box"></div>';
   switch (action) {
     case 'approve':
@@ -1928,6 +2622,22 @@ function openActionDialog(id, action) {
       break;
     }
     case 'return': {
+      if (custodyOn()) {
+        const lots = liveLots(loanLots(r)).sort((a, b) => a.name.localeCompare(b.name) || String(a.createdAt).localeCompare(String(b.createdAt)));
+        if (!lots.length) { toast('Nothing from this loan is out. Reload the page.', 'err'); return; }
+        const num = (n, h, label) => `<input type="number" name="${n}_${esc(h.id)}" min="0" max="${h.qty}" step="1" value="0" inputmode="numeric" aria-label="${label}: ${esc(h.name)} with ${esc(holderLabel(h))}">`;
+        title = 'Record return';
+        wide = true;
+        body = `<p>Enter what came back now. Anything still out stays on loan; record it when it comes back. Lost or broken units come off the total stock.</p>
+          <div class="ret-grid"><span></span><span>Back</span><span>Lost</span>
+          ${lots.map(h => `<span class="ret-who"><b>${esc(h.name)}</b><small>${esc(holderLabel(h))} has ${h.qty}</small></span>${num('b', h, 'Came back')}${num('l', h, 'Lost')}`).join('')}</div>
+          <p><button type="button" class="link" data-fill-all>Everything came back</button></p>
+          ${noteField('Note (optional)', { placeholder: 'e.g. One servo came back burnt' })}${remarkField(id)}`;
+        confirm = 'Record return';
+        extra = fd => ({ returns: Object.fromEntries(lots.map(h => [h.id, { back: Number(fd.get('b_' + h.id) || 0), lost: Number(fd.get('l_' + h.id) || 0) }])) });
+        wire = dlg => { dlg.querySelector('[data-fill-all]').onclick = () => { lots.forEach(h => { dlg.querySelector(`[name="b_${CSS.escape(h.id)}"]`).value = h.qty; dlg.querySelector(`[name="l_${CSS.escape(h.id)}"]`).value = 0; }); }; };
+        break;
+      }
       const ret = (r.items || []).filter(i => i.kind !== 'consumable');
       title = 'Mark returned';
       body = `<p>Enter what actually came back. Anything missing is written off the total stock and noted on the request.</p>
@@ -1937,6 +2647,13 @@ function openActionDialog(id, action) {
       extra = fd => ({ returned: Object.fromEntries(ret.map(i => [i.componentId, Number(fd.get('ret_' + i.componentId))])) });
       break;
     }
+    case 'extend':
+      title = 'Change return date';
+      body = `<p>${r.dueDate ? `Due ${fmtDay(r.dueDate)} now.` : 'No return date yet.'} The new date applies to everyone holding parts from this loan.</p>
+        <div class="field short"><label for="d-due">Return by</label><input id="d-due" name="due" type="date" required min="${localDate()}" value="${esc(r.dueDate && r.dueDate >= localDate() ? r.dueDate : addDays(7))}"></div>${noteField('Note (optional)', { placeholder: 'e.g. Extended for the hackathon' })}`;
+      confirm = 'Save date';
+      extra = fd => ({ dueDate: fd.get('due') || '' });
+      break;
     case 'cancel':
       title = 'Cancel request';
       body = (parts && r.status === 'approved' ? '<p>The reserved parts go back on the shelf.</p>' : '') + noteField('Note (optional)') + remarkField(id);
@@ -1960,12 +2677,13 @@ function openActionDialog(id, action) {
       // Only send a list when it differs, so plain hand-overs don't rewrite the request.
       if (act !== 'issue' || lineKey(items) !== lineKey(r.items)) x = { ...x, items };
     }
-    await B.transition(id, act, { note, ...x }, S.user.email);
+    await runTransition(id, act, { note, ...x });
     await saveRemark(id, fd);
     toast(`Request #${shortId(id)} updated.`);
   };
-  openDialog({ title, body, confirm, danger, dismiss: dismissLabel, wide: !!ed, onConfirm: run(action), alt: alt && { label: alt.label, onConfirm: run(alt.action) } });
+  openDialog({ title, body, confirm, danger, dismiss: dismissLabel, wide: wide || !!ed, onConfirm: run(action), alt: alt && { label: alt.label, onConfirm: run(alt.action) } });
   if (ed) wireAllot(ed);
+  if (wire) wire($('#dlg'));
 }
 function remarkDialog(id) {
   openDialog({
@@ -2001,6 +2719,7 @@ function compDialog(id) {
         <div class="field"><label for="d-total">Total quantity</label><input id="d-total" name="totalQty" type="number" min="${out}" step="1" required value="${c ? c.totalQty : 1}" inputmode="numeric">${out ? `<small>${plural(out, 'unit')} out or set aside right now.</small>` : ''}</div>
       </div>
       <div class="field"><label for="d-notes">Note, shown to everyone (optional)</label><input id="d-notes" name="notes" maxlength="160" value="${esc(c ? c.notes : '')}" placeholder="e.g. 3.3 V logic, headers soldered"></div>
+      <label class="check-line"><input type="checkbox" name="forwardApproval" ${c && c.forwardApproval ? 'checked' : ''}> Passing it on to someone else needs core-team approval${approvalMode() !== 'flagged' ? ` <span class="muted">(ignored while the Admins page says “${approvalMode() === 'always' ? 'Always' : 'Never'}”)</span>` : ''}</label>
       <div class="private-box">
         <p class="private-h">Core team only</p>
         <div class="field"><label for="d-remarks">Remarks</label><textarea id="d-remarks" name="remarks" rows="2" maxlength="1000" placeholder="e.g. Two units have loose USB ports. Bought from Robu, Aug 2025.">${esc(priv.remarks || '')}</textarea></div>
@@ -2134,7 +2853,7 @@ function bulkDialog() {
       const rows = parseCSV(String(fd.get('csv') || ''));
       if (!rows.length) throw new Error('Paste at least one line.');
       // Header row → match columns by name; otherwise use the fixed order.
-      const ALIAS = { name: 'name', part: 'name', item: 'name', category: 'category', quantity: 'quantity', qty: 'quantity', type: 'type', location: 'location', notes: 'notes', note: 'notes', tags: 'tags', remarks: 'remarks', remark: 'remarks', rate: 'rate', rate_inr: 'rate', price: 'rate', age: 'age', age_years: 'age', name_on_sheet: 'sheetName' };
+      const ALIAS = { name: 'name', part: 'name', item: 'name', category: 'category', quantity: 'quantity', qty: 'quantity', type: 'type', location: 'location', notes: 'notes', note: 'notes', tags: 'tags', remarks: 'remarks', remark: 'remarks', rate: 'rate', rate_inr: 'rate', price: 'rate', approval: 'approval', needs_approval: 'approval', age: 'age', age_years: 'age', name_on_sheet: 'sheetName' };
       let cols = ['name', 'category', 'quantity', 'type', 'location', 'notes', 'tags', 'remarks', 'rate'];
       const head = rows[0].map(h => ALIAS[h.trim().toLowerCase().replace(/[\s-]+/g, '_')]);
       if (head.includes('name')) { cols = head; rows.shift(); }
@@ -2153,7 +2872,7 @@ function bulkDialog() {
         if (seen.has(key)) { dupes.push(v.name); return; }
         if (v.quantity === '' || !Number.isInteger(n) || n < 0) { bad.push(i + 1); return; }
         seen.add(key);
-        good.push({ part: { name: v.name, category: v.category, totalQty: n, kind: /^c/i.test(v.type || '') ? 'consumable' : 'returnable', location: v.location || '', notes: v.notes, tags: v.tags }, priv });
+        good.push({ part: { name: v.name, category: v.category, totalQty: n, kind: /^c/i.test(v.type || '') ? 'consumable' : 'returnable', location: v.location || '', notes: v.notes, tags: v.tags, forwardApproval: /^(y|yes|true|1|needs?)$/i.test(v.approval || '') }, priv });
       });
       const filling = fd.get('fill') ? fills : [];
       if (!good.length && !filling.length) throw new Error(`Nothing to import. ${dupes.length ? `${plural(dupes.length, 'name')} already exist${dupes.length === 1 ? 's' : ''}. ` : ''}${bad.length ? `Lines with a missing name or a quantity that isn’t a whole number: ${bad.slice(0, 8).join(', ')}.` : ''}`);
@@ -2188,18 +2907,24 @@ function toCSV(rows) {
 function exportDialog(what) {
   let csv, file, blurb;
   if (what === 'inventory') {
-    csv = toCSV([['name', 'category', 'quantity', 'type', 'location', 'notes', 'tags', 'remarks', 'rate', 'available', 'out'],
-      ...S.components.map(c => { const pv = S.priv[c.id] || {}; return [c.name, c.category, c.totalQty, c.kind, (locOf(c) || {}).name || '', c.notes, (c.tags || []).join('; '), pv.remarks || '', pv.rate ?? '', c.availableQty, c.totalQty - c.availableQty]; })]);
+    csv = toCSV([['name', 'category', 'quantity', 'type', 'location', 'notes', 'tags', 'remarks', 'rate', 'available', 'out', 'approval'],
+      ...S.components.map(c => { const pv = S.priv[c.id] || {}; return [c.name, c.category, c.totalQty, c.kind, (locOf(c) || {}).name || '', c.notes, (c.tags || []).join('; '), pv.remarks || '', pv.rate ?? '', c.availableQty, c.totalQty - c.availableQty, c.forwardApproval ? 'yes' : '']; })]);
     file = `ehc-inventory-${localDate()}.csv`;
-    blurb = 'The first nine columns match Bulk import, including the core-team remarks and rate. Keep this file private, so this doubles as a backup you can paste back in.';
+    blurb = 'Columns match Bulk import, including the core-team remarks, rate and approval flag. Keep this file private, so this doubles as a backup you can paste back in.';
+  } else if (what === 'holders') {
+    const rows = liveLots(S.holdings).sort((a, b) => a.name.localeCompare(b.name));
+    csv = toCSV([['part', 'qty', 'holder', 'email', 'got_it', 'from', 'due', 'loan', 'loan_title', 'loan_requester'],
+      ...rows.map(h => { const r = S.allRequests.find(x => x.id === h.requestId) || {}; return [h.name, h.qty, personName(h.holderEmail, h.holderName), h.holderEmail, h.createdAt, h.fromEmail ? personName(h.fromEmail, h.fromName) : 'club', h.dueDate, h.requestId, r.title || '', r.requesterEmail || '']; })]);
+    file = `ehc-who-has-what-${localDate()}.csv`;
+    blurb = 'Every unit out right now and who has it, including parts passed on between members.';
   } else {
-    csv = toCSV([['id', 'created', 'type', 'status', 'requester', 'email', 'title', 'items', 'needed_by', 'due', 'returned', 'last_updated_by', 'note', 'not_returned'],
-      ...S.allRequests.map(r => [r.id, r.createdAt, r.type, isOverdue(r) ? 'overdue' : r.status, personName(r.requesterEmail, r.requesterName), r.requesterEmail, r.title, (r.items || []).map(i => `${i.qty}x ${i.name}`).join('; '), r.neededBy, r.dueDate, r.returnedAt, r.handledBy, r.adminNote, r.lossNote])]);
+    csv = toCSV([['id', 'created', 'type', 'status', 'requester', 'email', 'title', 'items', 'needed_by', 'due', 'returned', 'last_updated_by', 'note', 'not_returned', 'still_out'],
+      ...S.allRequests.map(r => [r.id, r.createdAt, r.type, isOverdue(r) ? 'overdue' : r.status, personName(r.requesterEmail, r.requesterName), r.requesterEmail, r.title, (r.items || []).map(i => `${i.qty}x ${i.name}`).join('; '), r.neededBy, r.dueDate, r.returnedAt, r.handledBy, r.adminNote, r.lossNote, r.status === 'issued' && r.type === 'component' ? outQtyOf(r) : ''])]);
     file = `ehc-requests-${localDate()}.csv`;
     blurb = 'Every request with its status, for records or a semester report.';
   }
   openDialog({
-    title: what === 'inventory' ? 'Export inventory' : 'Export requests', confirm: 'Download CSV', wide: true,
+    title: { inventory: 'Export inventory', holders: 'Who has what' }[what] || 'Export requests', confirm: 'Download CSV', wide: true,
     body: `<p>${blurb}</p><div class="field"><label for="d-out">CSV</label><textarea id="d-out" class="code" rows="9" readonly>${esc(csv)}</textarea></div><button type="button" class="btn ghost sm" data-copy>Copy to clipboard</button>`,
     onConfirm: async () => {
       const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
@@ -3292,10 +4017,36 @@ const ACTIONS = {
   'queue-filter': el => { S.queueFilter = el.dataset.f; render(); },
   'req-action': async el => {
     if (el.dataset.action !== 'review') { openActionDialog(el.dataset.id, el.dataset.action); return; }
-    try { await B.transition(el.dataset.id, 'review', {}, S.user.email); toast(`#${shortId(el.dataset.id)} is under review. The requester can’t change it now.`); }
+    try { await runTransition(el.dataset.id, 'review'); toast(`#${shortId(el.dataset.id)} is under review. The requester can’t change it now.`); }
     catch (e) { toast(friendly(e), 'err'); }
   },
   'req-remark': el => remarkDialog(el.dataset.id),
+  'req-pass': el => adminPassDialog(el.dataset.id),
+  'lot-pass': el => passDialog(el.dataset.id),
+  'offer-answer': el => answerDialog(el.dataset.id, el.dataset.a),
+  'offer-cancel': el => {
+    const t = S.transfers.find(x => x.id === el.dataset.id);
+    if (!t) return;
+    openDialog({
+      title: 'Withdraw hand-over', confirm: 'Withdraw', dismiss: 'Keep it', danger: true,
+      body: `<p>${t.qty} × ${esc(t.name)} stay with you. ${esc(nameOf(t.toEmail, t.toName))} won’t be able to accept it any more.</p>`,
+      onConfirm: async () => { await B.batchWrite(planCancelOffer(t, t.id, meEmail())); toast('Withdrawn.'); },
+    });
+  },
+  'tr-action': el => transferActionDialog(el.dataset.id, el.dataset.a),
+  'tr-remark': el => openDialog({
+    title: 'Core team remark', confirm: 'Save remark', body: trRemarkField(el.dataset.id),
+    onConfirm: async fd => { await saveTrRemark(el.dataset.id, fd); toast('Remark saved.'); },
+  }),
+  'comp-history': el => partHistoryDialog(el.dataset.id),
+  'flag-pricey': () => {
+    const list = S.components.filter(c => !c.forwardApproval && c.kind !== 'consumable' && Number((S.priv[c.id] || {}).rate) >= 1000);
+    openDialog({
+      title: 'Mark parts for approval', confirm: `Mark ${plural(list.length, 'part')}`,
+      body: `<p>Passing these on will need one of you to approve, while the setting is “Only for parts marked”. You can untick any of them later in Edit.</p><ul class="check">${list.map(c => `<li><span>${esc(c.name)}</span><span class="avail">₹${Number(S.priv[c.id].rate).toLocaleString('en-IN')}</span></li>`).join('')}</ul>`,
+      onConfirm: async () => { await B.batchWrite(list.map(c => ({ op: 'update', path: `components/${c.id}`, data: { forwardApproval: true, updatedAt: nowISO() } }))); toast(`Marked ${plural(list.length, 'part')}.`); },
+    });
+  },
   'comp-new': () => compDialog(),
   'comp-edit': el => compDialog(el.dataset.id),
   'comp-del': el => compDelete(el.dataset.id),
@@ -3311,6 +4062,12 @@ const ACTIONS = {
   },
 };
 const FORMS = {
+  'handover-mode': async f => {
+    const mode = new FormData(f).get('mode');
+    if (!APPROVAL_MODES.includes(mode)) return;
+    try { await B.setPath('config/inventory', { forwardApproval: mode, updatedAt: SERVER_TIME, by: S.user.email }, true); toast('Saved. It applies to new hand-overs.'); }
+    catch (e) { toast(friendly(e), 'err'); }
+  },
   'site-settings': async f => {
     const fd = new FormData(f), v = k => String(fd.get(k) || '').trim();
     const links = ['instagram', 'linkedin', 'github'].map(v);
@@ -3391,7 +4148,8 @@ async function handleAuth(u) {
   S.authReady = true;
   stopDisplay(); closeEventView();
   S.site = { settings: null, admin: null, team: [], projects: [], gallery: [] };
-  Object.assign(S, { user: null, isAdmin: false, profile: null, needsProfile: false, components: [], myRequests: [], allRequests: [], admins: [], users: {}, locations: [], priv: {}, reqPriv: {}, events: [], myAtt: {} });
+  Object.assign(S, { user: null, isAdmin: false, profile: null, needsProfile: false, components: [], myRequests: [], allRequests: [], admins: [], users: {}, locations: [], priv: {}, reqPriv: {}, events: [], myAtt: {},
+    holdings: [], transfers: [], trPriv: {}, invCfg: {}, custodyOff: false, custodyReady: false, requestsReady: false, migrated: new Set() });
   if (!u) { render(); return; }
   if (!emailAllowed(u.email) || u.verified === false) {
     S.authError = `${u.email} isn’t a ${domainsText()} account. Sign in with your college Google account.`;
@@ -3411,8 +4169,26 @@ async function handleAuth(u) {
     render();
   }));
   unsubs.push(B.watchMyRequests(u.email, list => { S.myRequests = list.sort(byNewest); render(); }));
+  // Custody (lots and hand-overs). If the database refuses, the new rules aren't deployed yet: fall back to
+  // whole-request returns instead of failing every hand-over.
+  const custodyErr = e => {
+    if (String((e && e.code) || '').includes('permission-denied')) { if (!S.custodyOff) { S.custodyOff = true; render(); } }
+    else toast(friendly(e), 'err');
+  };
+  unsubs.push(B.watchPath('config', list => { S.invCfg = list.find(d => d.id === 'inventory') || {}; render(); }, null, () => {}));
   if (S.isAdmin) {
-    unsubs.push(B.watchAllRequests(list => { S.allRequests = list.sort(byNewest); render(); }));
+    unsubs.push(B.watchPath('holdings', list => { S.holdings = list; S.custodyReady = true; render(); migrateOldLoans(); }, ['status', '==', 'active'], custodyErr));
+    unsubs.push(B.watchPath('transfers', list => { S.transfers = list; render(); }, ['status', 'in', TRANSFER_OPEN], custodyErr));
+    unsubs.push(B.watchPath('transferPrivate', list => { S.trPriv = Object.fromEntries(list.map(d => [d.id, d])); render(); }, null, custodyErr));
+  } else {
+    const tr = { in: [], out: [] };
+    const mergeT = () => { S.transfers = [...new Map([...tr.in, ...tr.out].map(t => [t.id, t])).values()]; render(); };
+    unsubs.push(B.watchPath('holdings', list => { S.holdings = list; S.custodyReady = true; render(); }, ['holderEmail', '==', u.email], custodyErr));
+    unsubs.push(B.watchPath('transfers', list => { tr.in = list; mergeT(); }, ['toEmail', '==', u.email], custodyErr));
+    unsubs.push(B.watchPath('transfers', list => { tr.out = list; mergeT(); }, ['fromEmail', '==', u.email], custodyErr));
+  }
+  if (S.isAdmin) {
+    unsubs.push(B.watchAllRequests(list => { S.allRequests = list.sort(byNewest); S.requestsReady = true; render(); migrateOldLoans(); }));
     unsubs.push(B.watchAdmins(list => { S.admins = list; render(); }));
     unsubs.push(B.watchUsers(map => { S.users = map; render(); }));
     unsubs.push(B.watchLocations(list => { S.locations = list; render(); }));
@@ -3442,6 +4218,7 @@ async function handleAuth(u) {
     return;
   }
   B.onAuth(handleAuth);
+  if (DEMO) window.EHC_PREVIEW = { S, B, render }; // for automated checks of the preview only
 })();
 </script>
 </body>
