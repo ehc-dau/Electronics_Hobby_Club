@@ -9,6 +9,7 @@ rules_version = '2';
 // public/inventory/index.html, change it here too. Two domains: '^[^@]+@(dau|daiict)[.]ac[.]in$'
 //
 // Deploy after every change:  firebase deploy --only firestore:rules
+// Tests: tests/rules (run by .github/workflows/firestore-rules.yml on every change to this file)
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -139,6 +140,164 @@ service cloud.firestore {
     // request document, so anything they mustn't see lives here instead.
     match /requestPrivate/{requestId} {
       allow read, write: if isAdmin();
+    }
+
+    /* ---------------- custody: who holds what ---------------- */
+
+    // See the "Custody" comment in public/inventory/index.html. In short:
+    //   holdings/{id}   a lot: some units of one part from one loan, held by one person
+    //   transfers/{id}  a hand-over of units from one lot to another person
+    // The core team can write anything here (it records returns and confirms hand-overs).
+    // Members can only: offer units from a lot they hold, answer an offer addressed to them, withdraw
+    // their own offer, and, when accepting, write their new lot and take the same number of units off
+    // the giver's lot, all in one batch. Nobody can create units out of nothing.
+
+    function lotAt(id) {
+      return /databases/$(database)/documents/holdings/$(id);
+    }
+    function transferAt(id) {
+      return /databases/$(database)/documents/transfers/$(id);
+    }
+    // config/inventory.forwardApproval: 'flagged' (default: only parts with forwardApproval == true),
+    // 'always' or 'never'. The receiver accepting is always required on top.
+    function approvalNeeded(componentId) {
+      let cfg = /databases/$(database)/documents/config/inventory;
+      let comp = /databases/$(database)/documents/components/$(componentId);
+      let always = exists(cfg) && get(cfg).data.get('forwardApproval', 'flagged') == 'always';
+      let never = exists(cfg) && get(cfg).data.get('forwardApproval', 'flagged') == 'never';
+      return always
+        || (!never && exists(comp) && get(comp).data.get('forwardApproval', false) == true);
+    }
+
+    match /holdings/{holdingId} {
+      allow read: if isAdmin()
+        || (isCollege() && resource.data.holderEmail == myEmail());
+      allow create: if isAdmin() || receiverWritesOwnLot(holdingId);
+      allow update: if isAdmin() || receiverTakesFromGiver(holdingId);
+      allow delete: if isAdmin();
+    }
+
+    // The receiver's new lot, written in the same batch that marks the hand-over done.
+    function receiverWritesOwnLot(holdingId) {
+      let d = request.resource.data;
+      let t = getAfter(transferAt(d.transferId)).data;
+      return isCollege()
+        && d.keys().hasOnly(['componentId', 'name', 'requestId', 'rootId', 'parentId', 'transferId', 'holderEmail', 'holderName', 'fromEmail', 'fromName', 'qty', 'originalQty', 'returns', 'status', 'dueDate', 'note', 'createdAt', 'updatedAt'])
+        && holdingId == 't_' + d.transferId
+        && get(transferAt(d.transferId)).data.status == 'pending'
+        && t.status == 'done'
+        && t.toEmail == myEmail()
+        && d.holderEmail == myEmail()
+        && d.holderName is string && d.holderName.size() <= 60
+        && d.qty == t.qty && d.originalQty == t.qty
+        && d.componentId == t.componentId && d.name == t.name
+        && d.requestId == t.requestId && d.rootId == t.rootId
+        && d.parentId == t.holdingId
+        && d.fromEmail == t.fromEmail && d.fromName == t.fromName
+        && d.note == t.note && d.dueDate == t.dueDate
+        && d.returns is list && d.returns.size() == 0 && d.status == 'active'
+        && d.createdAt == request.time && d.updatedAt == request.time;
+    }
+
+    // The giver's lot loses exactly the units of the hand-over being completed in the same batch.
+    // The receiver can't read the giver's lot, so the app subtracts with increment(); this checks the result.
+    function receiverTakesFromGiver(holdingId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let t = getAfter(transferAt(after.lastTransferId)).data;
+      return isCollege()
+        && after.diff(before).affectedKeys().hasOnly(['qty', 'lastTransferId', 'updatedAt'])
+        && before.status == 'active'
+        && get(transferAt(after.lastTransferId)).data.status == 'pending'
+        && t.status == 'done'
+        && t.toEmail == myEmail()
+        && t.holdingId == holdingId
+        && after.qty == before.qty - t.qty
+        && after.qty >= 0
+        && after.updatedAt == request.time;
+    }
+
+    match /transfers/{transferId} {
+      allow read: if isAdmin()
+        || (isCollege() && (resource.data.fromEmail == myEmail() || resource.data.toEmail == myEmail()));
+      allow create: if isAdmin() || giverOffers();
+      allow update: if isAdmin() || receiverAnswers(transferId) || giverWithdraws();
+      allow delete: if isAdmin();
+    }
+
+    // A holder offers units from their own lot to another college account.
+    function giverOffers() {
+      let d = request.resource.data;
+      let lot = get(lotAt(d.holdingId)).data;
+      return isCollege()
+        && d.keys().hasOnly(['holdingId', 'requestId', 'rootId', 'componentId', 'name', 'qty', 'fromEmail', 'fromName', 'toEmail', 'toName', 'note', 'dueDate', 'needsApproval', 'status', 'createdAt', 'updatedAt'])
+        && d.status == 'pending'
+        && d.fromEmail == myEmail()
+        && lot.holderEmail == myEmail()
+        && lot.status == 'active'
+        && d.qty is int && d.qty >= 1 && d.qty <= lot.qty
+        && d.componentId == lot.componentId && d.name == lot.name
+        && d.requestId == lot.requestId && d.rootId == lot.rootId
+        && d.dueDate == lot.get('dueDate', '')
+        && d.toEmail is string && d.toEmail == d.toEmail.lower() && collegeEmail(d.toEmail) && d.toEmail != myEmail()
+        && d.toName == ''
+        && d.fromName is string && d.fromName.size() <= 60
+        && d.note is string && d.note.size() <= 500
+        && d.needsApproval == approvalNeeded(lot.componentId)
+        && d.createdAt == request.time && d.updatedAt == request.time;
+    }
+
+    // The receiver declines, accepts (the core team confirms), or accepts and takes custody directly
+    // when no approval is pending.
+    function receiverAnswers(transferId) {
+      let t = resource.data;
+      let a = request.resource.data;
+      return isCollege()
+        && t.toEmail == myEmail()
+        && a.diff(t).affectedKeys().hasOnly(['status', 'toName', 'replyNote', 'acceptedAt', 'doneAt', 'decidedAt', 'updatedAt'])
+        && a.toName is string && a.toName.size() <= 60
+        && a.get('replyNote', '') is string && a.get('replyNote', '').size() <= 500
+        && a.updatedAt == request.time
+        && (
+          (a.status == 'declined' && t.status in ['pending', 'accepted'] && a.decidedAt == request.time)
+          || (a.status == 'accepted' && t.status == 'pending' && a.acceptedAt == request.time)
+          || (a.status == 'done' && t.status == 'pending'
+              && (t.needsApproval == false || t.get('approvedAt', null) != null)
+              && a.acceptedAt == request.time && a.doneAt == request.time
+              && custodyMoved(transferId, t))
+        );
+    }
+    function custodyMoved(transferId, t) {
+      let before = get(lotAt(t.holdingId)).data;
+      let after = getAfter(lotAt(t.holdingId)).data;
+      return after.qty == before.qty - t.qty
+        && after.lastTransferId == transferId
+        && existsAfter(lotAt('t_' + transferId));
+    }
+
+    function giverWithdraws() {
+      let t = resource.data;
+      let a = request.resource.data;
+      return isCollege()
+        && t.fromEmail == myEmail()
+        && t.status in ['pending', 'accepted']
+        && a.status == 'cancelled'
+        && a.diff(t).affectedKeys().hasOnly(['status', 'decidedAt', 'updatedAt'])
+        && a.decidedAt == request.time && a.updatedAt == request.time;
+    }
+
+    // transferPrivate/{transferId}: core-team remarks on a hand-over.
+    match /transferPrivate/{transferId} {
+      allow read, write: if isAdmin();
+    }
+
+    // config/inventory: settings every signed-in member's app needs (who approves hand-overs).
+    match /config/{docId} {
+      allow read: if isCollege();
+      allow write: if isAdmin()
+        && (docId != 'inventory'
+            || request.resource == null
+            || request.resource.data.get('forwardApproval', 'flagged') in ['flagged', 'always', 'never']);
     }
 
     /* ---------------- events and check-in ---------------- */
